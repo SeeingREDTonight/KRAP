@@ -1385,6 +1385,40 @@ class KRAP:
         # off by default: nothing is recorded unless the owner opts in
         self.qgl_log = config.getboolean("qgl_log", False)
         self.resonance_z = config.getfloat("resonance_z", 20., minval=0.)
+        # homing: refuse a home that would cross a red zone, or (move) first
+        # move the other axis clear; the axis whose home does the moving
+        self.homing_clearance = config.getchoice(
+            "homing_clearance", {"refuse": "refuse", "move": "move"},
+            "refuse")
+        axes = config.get("homing_clearance_axes", None)
+        axes = axes.strip().lower() if axes else None
+        if axes is None:
+            self.homing_axis = None
+        elif axes in ("x", "y"):
+            self.homing_axis = "xy".index(axes)
+        elif axes == "xy":
+            raise config.error(
+                "KRAP: homing_clearance_axes must be x or y; both would"
+                " refuse every cold G28, whose first axis always homes with"
+                " the other unknown")
+        else:
+            raise config.error(
+                "KRAP: homing_clearance_axes must be x or y, not '%s'" % axes)
+        if self.homing_clearance == "move" and self.homing_axis is None:
+            raise config.error(
+                "KRAP: homing_clearance: move needs homing_clearance_axes"
+                " (x or y): the axis whose home first moves the other axis"
+                " clear")
+        # [safe_z_home] is read, not registered: its values only set defaults
+        szh = (config.getsection("safe_z_home")
+               if config.has_section("safe_z_home") else None)
+        szh_hop = (szh.getfloat("z_hop", None, note_valid=False)
+                   if szh is not None else None)
+        self.homing_z_hop = config.getfloat(
+            "homing_z_hop", 10.0 if szh_hop is None else szh_hop)
+        self.home_y_first = (szh.getboolean("home_y_before_x", False,
+                                            note_valid=False)
+                             if szh is not None else False)
         self.print_stats = None
         self._probing = 0               # >0 while KRAP runs a mesh or QGL
         self._probing_wrapped = set()
