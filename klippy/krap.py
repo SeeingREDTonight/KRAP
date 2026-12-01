@@ -2380,6 +2380,18 @@ class KRAP:
             gcmd.respond_info(msg)
         return False
 
+    def _kalico_scan_probe(self, gcmd):
+        """The probe Kalico's bed_mesh would scan with, or None: PROBE= or
+        the default through probe_list (ProbeList.get_command_probe), else
+        the plain probe object."""
+        plist = self.printer.lookup_object("probe_list", None)
+        if plist is None:
+            return self.printer.lookup_object("probe", None)
+        try:
+            return plist.get_command_probe(gcmd, None)
+        except self.printer.command_error:
+            return None
+
     def _rapid_mesh(self, gcmd, zones):
         """Full-bed METHOD=rapid_scan on Klipper/Kalico's own bed mesh: KRAP
         supplies the scan path (reachable points only, routed around the
@@ -2394,19 +2406,16 @@ class KRAP:
         kind, bmc, obj = backend
         # only take over if bed mesh will really run a rapid scan; otherwise
         # it would probe the full grid point by point (into the red zones)
-        pprobe = self.printer.lookup_object("probe", None)
-        if pprobe is None:
-            return False
         if kind == "klipper":
+            pprobe = self.printer.lookup_object("probe", None)
+            if pprobe is None:
+                return False
             try:
                 name = pprobe.get_status(None).get("name", "")
             except Exception:
                 return False
             if not rapid_scan_probe_ok(name):
                 return False
-        elif not hasattr(getattr(pprobe, "mcu_probe", None),
-                         "begin_collect_distance"):
-            return False
         planned = self._plan_multi(zones, self._mesh_counts(gcmd))
         if planned is None:
             return False
@@ -2416,6 +2425,16 @@ class KRAP:
         plan = self.plan_rapid(pts, None, zones)
         if plan is None or len(plan["reached"]) == len(pts):
             return False
+        # Kalico's bed_mesh rapid-scans with whichever probe it resolves
+        # (PROBE= or the default) if that probe has begin_collect_distance.
+        # Copy that gate and decline before anything moves or is swapped;
+        # there is no runtime catch, so the two can't disagree.
+        if kind == "kalico":
+            probe = self._kalico_scan_probe(gcmd)
+            if not hasattr(getattr(probe, "mcu_probe", None),
+                           "begin_collect_distance"):
+                return self._decline_rapid(
+                    gcmd, getattr(probe, "name", "this probe"), False)
         # mainline's bed_mesh only rapid-scans with probe_eddy_current;
         # eddy-ng's installer patches that gate. Decline before anything
         # moves, rather than let bed_mesh probe point by point.
@@ -2437,6 +2456,10 @@ class KRAP:
 
         restore = []
         if kind == "kalico":
+            # Kalico's retry and alternate-direction loop isn't reachable
+            # from bed_mesh: probe_finalize returns nothing, so
+            # _start_rapid_scan makes one pass, and these two swaps see
+            # one path and one result set.
             helper = obj
             orig_gen = helper._generate_rapid_path
             orig_fin = helper.finalize_callback
