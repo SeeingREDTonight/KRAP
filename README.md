@@ -64,8 +64,8 @@ The script:
 1. Links `krap.py`, `krap_redzone.py` and `krap_purge.py` into Klipper. It uses `klippy/plugins/` on Kalico and `klippy/extras/` on mainline Klipper, chosen automatically.
 2. Links the KRAP page component into Moonraker.
 3. Hides those links from Klipper's and Moonraker's git, so the update manager doesn't call them "dirty".
-4. Copies `krap.cfg` into your config folder. **An existing `krap.cfg` is never overwritten.**
-5. Asks before adding `[include krap.cfg]` as the first line of `printer.cfg`, and keeps a backup (`printer.cfg.before-krap`).
+4. Copies `krap.cfg` into a `krap/` folder in your config folder. **An existing `krap.cfg` is never overwritten.** If an older install left `krap.cfg` loose in the config folder, it offers to move it into `krap/` and update the include in `printer.cfg` (backup: `printer.cfg.before-krap-folder`).
+5. Asks before adding `[include krap/krap.cfg]` as the first line of `printer.cfg`, and keeps a backup (`printer.cfg.before-krap`).
 6. Adds `[krap_ui]` to `moonraker.conf`, and asks whether to add KRAP to the update manager.
 7. Adds the KRAP link to Mainsail's sidebar (`.theme/navi.json`), keeping any links already there.
 8. Asks before restarting Klipper and Moonraker.
@@ -101,12 +101,13 @@ ln -sf ~/KRAP/moonraker/krap_ui.py ~/moonraker/moonraker/components/krap_ui.py
 echo "klippy/plugins/krap*.py" >> ~/klipper/.git/info/exclude      # or klippy/extras/
 echo "moonraker/components/krap_ui.py" >> ~/moonraker/.git/info/exclude
 
-cp ~/KRAP/config/krap.cfg ~/printer_data/config/
+mkdir -p ~/printer_data/config/krap
+cp ~/KRAP/config/krap.cfg ~/printer_data/config/krap/
 ```
 
 Then:
 
-- Put `[include krap.cfg]` on the **first line** of `printer.cfg`. It must come before `[bed_mesh]`, `[quad_gantry_level]` and your probe section for placeholders to work.
+- Put `[include krap/krap.cfg]` on the **first line** of `printer.cfg`. It must come before `[bed_mesh]`, `[quad_gantry_level]` and your probe section for placeholders to work.
 - Add the contents of [`moonraker/moonraker.conf.example`](moonraker/moonraker.conf.example) to `moonraker.conf`.
 - Add the entry in [`mainsail/navi.json`](mainsail/navi.json) to `~/printer_data/config/.theme/navi.json`. Create the file if it doesn't exist; it's a JSON list, so put the entry inside the existing `[ ]`.
 - Restart Moonraker and Klipper.
@@ -304,7 +305,9 @@ To find `z_max`, park the nozzle just beside the obstacle and jog Z down until t
 
 ## Configuration
 
-Everything lives in `krap.cfg`. Every `[krap]` option is optional.
+Everything lives in `krap/krap.cfg`. Every `[krap]` option is optional.
+
+**One folder for everything KRAP.** KRAP keeps all its files in the `krap/` folder next to `krap.cfg`: the QGL and mesh logs (`krap_qgl.json`, `krap_mesh.json`), speed test results (`krap_scan_speed.csv` / `.json`) and the slicer and CAD exports. Nothing ends up loose in your config folder. Files left loose by older versions are moved in at startup (never over a file that's already there). `data_folder:` in `[krap]` changes the folder; it's relative to the config folder.
 
 ```ini
 [krap]
@@ -361,7 +364,7 @@ home_xy_position: krap  # the centre of the bed
 probe_points: krap      # the centre of travel, at Z resonance_z (20)
 ```
 
-At startup KRAP replaces each `krap` with values planned from your zones, bed limits and probe offset, before Klipper reads those sections. Change a zone, restart, and everything follows. This only works if `[include krap.cfg]` comes **before** those sections, so make it the first line of `printer.cfg`.
+At startup KRAP replaces each `krap` with values planned from your zones, bed limits and probe offset, before Klipper reads those sections. Change a zone, restart, and everything follows. This only works if `[include krap/krap.cfg]` comes **before** those sections, so make it the first line of `printer.cfg`.
 
 The **Z homing spot** is the centre of the bed. If that would put the nozzle in a red zone, or the probe off the bed, KRAP uses the nearest spot where both are fine. `zero_reference_position: krap` gets the same point, so the mesh's zero stays where Z was homed. The **resonance point** is the centre of travel, moved the same way if it's in a zone. `KRAP_CALC` prints both, and `KRAP_CENTER` drives the toolhead to either one.
 
@@ -414,7 +417,7 @@ The defaults are set for printing. A good first layer has a margin of roughly ±
 
 Home first and let things settle (bed at temperature for a few minutes, nozzle either cold or held at a steady temperature) so there's less drift. The test takes a few minutes, mostly the slow scans. Your loaded mesh is restored afterwards.
 
-**Results.** The console gets one line per speed: pass or FAIL, then the average and maximum height difference from the slow scans (in mm, drift removed), with the maximum also shown as a percentage of a 0.2 mm layer to put it in scale (`LAYER_HEIGHT=` changes the layer it compares against; it doesn't affect pass or fail). Then you get the recommendation, and a note if the surface drifted noticeably during the test. The details go to two files in your config folder:
+**Results.** The console gets one line per speed: pass or FAIL, then the average and maximum height difference from the slow scans (in mm, drift removed), with the maximum also shown as a percentage of a 0.2 mm layer to put it in scale (`LAYER_HEIGHT=` changes the layer it compares against; it doesn't affect pass or fail). Then you get the recommendation, and a note if the surface drifted noticeably during the test. The details go to two files in the `krap/` folder:
 
 - `krap_scan_speed.csv`, one row per scan, ready for a spreadsheet: pass/fail, average, max, RMS overall, at the row ends and in the middle, offset, tilt X/Y, scan lag, scan time, the probe's sample counts, and bed, nozzle and Beacon coil temperatures at the start and end.
 - `krap_scan_speed.json`, the same plus every scan's full height matrix.
@@ -455,7 +458,7 @@ QGL works out each Z motor's correction from `gantry_corners`: where the gantry 
 
 `KRAP_QGL_LOG` lists recent runs (each pass's range, which corner was furthest out) and checks each Z motor for **slack**: a motor that consistently moves a little more or less than asked when going down. A motor flagged there is worth checking for belt tension or a loose pulley.
 
-Logging is **off by default** and stays on your printer. Data is kept in `krap_qgl.json` in your config folder.
+Logging is **off by default** and stays on your printer. Data is kept in `krap/krap_qgl.json`.
 
 ---
 
@@ -522,7 +525,7 @@ Off by default. With `scale_size: True`, the print's longest side is placed with
 
 KRAP stops a bad move at the printer, which saves the hardware but fails the print. Giving the slicer the same zones means it never plans that move in the first place.
 
-Run `KRAP_EXPORT`, or press **Export files** on the KRAP page. It writes these to your config folder, where you can download them from Mainsail's file manager or the links on the page:
+Run `KRAP_EXPORT`, or press **Export files** on the KRAP page. It writes these to the `krap/` folder, where you can download them from Mainsail's file manager or the links on the page:
 
 | File | Use it for |
 |---|---|
@@ -584,7 +587,7 @@ The page only uses Moonraker's normal printer API. If it says Moonraker refused 
 | `PURGE_KRAP [SHAPE=] [SIDE=] [DIRECTION=] [LOCATION=x,y] [PRINT_TIME=] [PREVIEW=1]` | adaptive purge next to the print (KAMP: `LINE_PURGE`) |
 | `KRAP_SCAN_SPEED_TEST [SPEEDS=] [REF_SPEED=] [TOLERANCE=] [MAX_DEVIATION=] [DRIFT_CHECK=] [LAYER_HEIGHT=]` | find the fastest scan speed that still matches a slow scan; keeps each scan as a `krap_speed_*` mesh (`CLEAR=1` removes them); writes details to `krap_scan_speed.csv` and `.json`, and a chart on the KRAP page |
 | `KRAP_CENTER [TARGET=bed\|travel]` | move the toolhead to the Z homing spot (bed centre) or the centre of travel, around the zones |
-| `KRAP_EXPORT` | write the zones as OrcaSlicer collision volumes, a slicer bed shape and bed model, and CAD keep-out files into the config folder |
+| `KRAP_EXPORT` | write the zones as OrcaSlicer collision volumes, a slicer bed shape and bed model, and CAD keep-out files into the `krap/` folder |
 
 ---
 
@@ -596,7 +599,7 @@ If you let the installer add KRAP to Moonraker's update manager, KRAP shows up i
 cd ~/KRAP && git pull
 ```
 
-Then restart Klipper. Updating never touches your `krap.cfg`.
+Then restart Klipper. Updating never touches your `krap.cfg`. After updating from a version that kept its files loose in the config folder, run `~/KRAP/install.sh` once to move `krap.cfg` into `krap/` too; KRAP moves its other files itself.
 
 To clear KRAP off your printer:
 
@@ -606,9 +609,9 @@ To clear KRAP off your printer:
 
 This removes the links, the git excludes and the sidebar entry. It deliberately leaves your config alone. Then:
 
-- remove `[include krap.cfg]` from `printer.cfg`, and replace any `krap` placeholders with numbers **first**, or Klipper won't start;
+- remove `[include krap/krap.cfg]` from `printer.cfg`, and replace any `krap` placeholders with numbers **first**, or Klipper won't start;
 - remove `[krap_ui]` and `[update_manager krap]` from `moonraker.conf`;
-- delete `krap.cfg`, `krap_qgl.json`, `krap_mesh.json`, the export files (`krap_bed_shape.stl`, `krap_bed_model.stl`, `krap_cad_keepout.*`, `krap_slicer_orca_volumes.txt`) and `~/KRAP` if you like.
+- delete the `krap/` folder in your config folder (config, logs and exports) and `~/KRAP` if you like.
 
 ---
 

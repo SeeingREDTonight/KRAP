@@ -104,9 +104,9 @@ if [ "$MODE" = uninstall ]; then
     [ -f "$CONFIG_DIR/.theme/navi.json" ] && navi remove
     grn "Links removed."
     info "Your config is untouched. Remove these yourself:"
-    info "  [include krap.cfg] in printer.cfg (and any 'krap' placeholders)"
+    info "  [include krap/krap.cfg] in printer.cfg (and any 'krap' placeholders)"
     info "  [krap_ui] and [update_manager krap] in moonraker.conf"
-    info "  krap.cfg, krap_qgl.json, krap_mesh.json and the krap_bed_*, krap_cad_*, krap_slicer_* exports in $CONFIG_DIR"
+    info "  the krap/ folder in $CONFIG_DIR (krap.cfg, logs and exports)"
     restart_services
     exit 0
 fi
@@ -129,29 +129,45 @@ else
     red "Moonraker not found at $MOONRAKER_DIR: skipping the KRAP page (set MOONRAKER_DIR)"
 fi
 
-# 3. Config template (never overwritten)
+# 3. Config template, in its own folder (never overwritten). KRAP keeps
+#    everything it writes (logs, speed test results, exports) there too.
+KDIR="$CONFIG_DIR/krap"
+PCFG="$CONFIG_DIR/printer.cfg"
 if [ -d "$CONFIG_DIR" ]; then
-    if [ -e "$CONFIG_DIR/krap.cfg" ]; then
-        info "krap.cfg already exists: left as it is"
+    mkdir -p "$KDIR"
+    if [ -e "$KDIR/krap.cfg" ]; then
+        info "krap/krap.cfg already exists: left as it is"
+    elif [ -e "$CONFIG_DIR/krap.cfg" ]; then
+        # older installs kept krap.cfg loose in the config folder
+        if ask "Move krap.cfg into the krap/ folder (and update printer.cfg's include)?"; then
+            mv "$CONFIG_DIR/krap.cfg" "$KDIR/krap.cfg"
+            if [ -f "$PCFG" ] && grep -qE '^\[include krap\.cfg\]' "$PCFG"; then
+                cp "$PCFG" "$PCFG.before-krap-folder"
+                sed -i 's|^\[include krap\.cfg\]|[include krap/krap.cfg]|' "$PCFG"
+                info "printer.cfg now includes krap/krap.cfg (backup: printer.cfg.before-krap-folder)"
+            fi
+            info "moved krap.cfg into $KDIR (KRAP moves its other files there on the next start)"
+        else
+            info "krap.cfg left where it is; KRAP still keeps its other files in krap/"
+        fi
     else
-        cp "$SRC/config/krap.cfg" "$CONFIG_DIR/krap.cfg"
-        info "copied krap.cfg into $CONFIG_DIR"
+        cp "$SRC/config/krap.cfg" "$KDIR/krap.cfg"
+        info "copied krap.cfg into $KDIR"
     fi
 else
     red "Config folder $CONFIG_DIR not found (set CONFIG_DIR): copy config/krap.cfg yourself"
 fi
 
 # 4. printer.cfg include: must be the first line so placeholders work
-PCFG="$CONFIG_DIR/printer.cfg"
 if [ -f "$PCFG" ]; then
-    if grep -qE '^\[include krap\.cfg\]' "$PCFG"; then
-        info "printer.cfg already includes krap.cfg"
-    elif ask "Add [include krap.cfg] as the first line of printer.cfg?"; then
+    if grep -qE '^\[include (krap/)?krap\.cfg\]' "$PCFG"; then
+        info "printer.cfg already includes KRAP"
+    elif ask "Add [include krap/krap.cfg] as the first line of printer.cfg?"; then
         cp "$PCFG" "$PCFG.before-krap"
-        { echo "[include krap.cfg]"; cat "$PCFG.before-krap"; } > "$PCFG"
+        { echo "[include krap/krap.cfg]"; cat "$PCFG.before-krap"; } > "$PCFG"
         info "added (backup: printer.cfg.before-krap)"
     else
-        info "Add [include krap.cfg] at the very top of printer.cfg yourself."
+        info "Add [include krap/krap.cfg] at the very top of printer.cfg yourself."
     fi
 fi
 
@@ -183,5 +199,5 @@ if [ -d "$CONFIG_DIR" ]; then
 fi
 
 grn "KRAP installed."
-info "Next: measure your red zones (see README) and add them to krap.cfg."
+info "Next: measure your red zones (see README) and add them to krap/krap.cfg."
 restart_services

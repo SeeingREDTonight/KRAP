@@ -1096,19 +1096,31 @@ class KRAP:
         self.print_stats = None
         self._probing = 0               # >0 while KRAP runs a mesh or QGL
         self._probing_wrapped = set()
-        self.qgl_file = config.get("qgl_data_file", None)
-        if self.qgl_file is None:
+        # everything KRAP writes (QGL and mesh logs, speed test results,
+        # slicer and CAD exports) goes in one folder, krap/ in the config
+        # folder by default
+        self.cfg_dir = None
+        try:
+            self.cfg_dir = os.path.dirname(os.path.abspath(
+                self.printer.get_start_args()["config_file"]))
+        except Exception:
+            pass
+        folder = config.get("data_folder", "krap")
+        self.data_dir = None
+        if self.cfg_dir or os.path.isabs(os.path.expanduser(folder)):
+            self.data_dir = os.path.join(self.cfg_dir or "",
+                                         os.path.expanduser(folder))
             try:
-                import os
-                cfgdir = os.path.dirname(os.path.abspath(
-                    self.printer.get_start_args()["config_file"]))
-                self.qgl_file = os.path.join(cfgdir, "krap_qgl.json")
-            except Exception:
-                self.qgl_file = None
+                os.makedirs(self.data_dir, exist_ok=True)
+                self._move_loose_files()
+            except OSError:
+                logging.exception("KRAP: could not set up %s", self.data_dir)
+        self.qgl_file = config.get("qgl_data_file", None)
+        if self.qgl_file is None and self.data_dir:
+            self.qgl_file = os.path.join(self.data_dir, "krap_qgl.json")
         self.qgl_data = self._qgl_load()
-        self.mesh_file = (os.path.join(os.path.dirname(self.qgl_file),
-                                       "krap_mesh.json")
-                          if self.qgl_file else None)
+        self.mesh_file = (os.path.join(self.data_dir, "krap_mesh.json")
+                          if self.data_dir else None)
         self.mesh_masks = self._json_load(self.mesh_file, {})
         self.qgl = None
         # run ids continue across restarts so runs stay distinguishable
@@ -1272,6 +1284,40 @@ class KRAP:
             name, cmd, desc=getattr(self.gcode, "gcode_help", {}).get(name))
 
     # ---- slope-filled point masks (for the heightmap preview) -------------
+    LOOSE_FILES = ("krap_qgl.json", "krap_mesh.json", "krap_scan_speed.json",
+                   "krap_scan_speed.csv", "krap_bed_shape.stl",
+                   "krap_bed_model.stl", "krap_cad_keepout.stl",
+                   "krap_cad_keepout.step", "krap_slicer_orca_volumes.txt")
+
+    def _move_loose_files(self):
+        """Earlier versions wrote their files straight into the config
+        folder: move them into the KRAP folder (once; never overwrites)."""
+        if not self.cfg_dir or os.path.abspath(self.data_dir) == \
+                os.path.abspath(self.cfg_dir):
+            return
+        moved = []
+        for name in self.LOOSE_FILES:
+            old = os.path.join(self.cfg_dir, name)
+            new = os.path.join(self.data_dir, name)
+            if os.path.isfile(old) and not os.path.exists(new):
+                os.replace(old, new)
+                moved.append(name)
+        if moved:
+            logging.info("KRAP: moved %s into %s", ", ".join(moved),
+                         self.data_dir)
+
+    def files_folder(self):
+        """The KRAP folder relative to the config folder (for the page's
+        download links), or None if it's outside it."""
+        if not (self.cfg_dir and self.data_dir):
+            return None
+        rel = os.path.relpath(self.data_dir, self.cfg_dir)
+        return None if rel.startswith("..") else rel.replace(os.sep, "/")
+
+    def _where(self):
+        rel = self.files_folder()
+        return ("%s/ in the config folder" % rel) if rel else self.data_dir
+
     @staticmethod
     def _json_load(path, default):
         import json
@@ -1696,6 +1742,7 @@ class KRAP:
             "mesh_masks": self.mesh_masks,
             "printing_guard": self._printing_guard(),
             "speed_test": self.speed_test,
+            "files_folder": self.files_folder(),
         }
         st.update(self.plan)
         return st
@@ -2927,10 +2974,10 @@ class KRAP:
 
     def _write_speed_log(self, data):
         """krap_scan_speed.json (everything, matrices included) and
-        krap_scan_speed.csv (one row per scan) in the config folder.
+        krap_scan_speed.csv (one row per scan) in the KRAP folder.
         Returns the file names written."""
         import json
-        folder = os.path.dirname(self.qgl_file) if self.qgl_file else None
+        folder = self.data_dir
         if not folder:
             return []
         rows = []
@@ -3217,15 +3264,15 @@ class KRAP:
                      " mm, drift removed. Pass: under %.4f RMS (row ends too)"
                      " and %.3f max" % (limit, max_dev))
         if files:
-            lines.append("  details: %s in the config folder; chart on the"
-                         " KRAP page" % " and ".join(files))
+            lines.append("  details: %s in %s; chart on the KRAP page" % (
+                " and ".join(files), self._where()))
         lines.append("  each scan is kept as a krap_speed_* mesh; remove them"
                      " with KRAP_SCAN_SPEED_TEST CLEAR=1 before SAVE_CONFIG")
         gcmd.respond_info("\n".join(lines))
 
     cmd_KRAP_EXPORT_help = ("Write the red zones as slicer collision volumes"
                             " (OrcaSlicer text), STL and STEP files into the"
-                            " config folder")
+                            " KRAP folder")
 
     def cmd_KRAP_EXPORT(self, gcmd):
         m = self.machine
@@ -3233,7 +3280,7 @@ class KRAP:
                              m.travel, m.z_travel)
         if not boxes:
             raise gcmd.error("KRAP: no enabled red zones to export")
-        folder = os.path.dirname(self.qgl_file) if self.qgl_file else None
+        folder = self.data_dir
         if not folder:
             raise gcmd.error("KRAP: can't find the config folder")
         orca = orca_volumes(boxes, m.z_travel)
@@ -3265,8 +3312,8 @@ class KRAP:
             m.bed.x1 - m.bed.x0, m.bed.y1 - m.bed.y0,
             0.0 - m.bed.x0 + 0.0, 0.0 - m.bed.y0 + 0.0)
         lines = [
-            "KRAP: exported %d zone(s), margin included, to the config folder"
-            % len(boxes),
+            "KRAP: exported %d zone(s), margin included, to %s"
+            % (len(boxes), self._where()),
             "  OrcaSlicer 2.5+ collision volumes (Printer settings > Basic"
             " information > Printable space > Toolhead collision volumes):",
             "    " + orca,

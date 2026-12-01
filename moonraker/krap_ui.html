@@ -156,11 +156,11 @@ button.primary{background:var(--brand);border-color:var(--violet);color:var(--gh
         <span class="muted" id="exportNote"></span>
       </div>
       <div class="row" id="exportLinks" style="margin-top:8px;display:none;gap:4px 14px">
-        <a href="/server/files/config/krap_bed_shape.stl" download title="Slicer: Bed shape > Custom">krap_bed_shape.stl</a>
-        <a href="/server/files/config/krap_bed_model.stl" download title="Slicer: Bed shape > Model">krap_bed_model.stl</a>
-        <a href="/server/files/config/krap_cad_keepout.stl" download title="CAD keep-out reference">krap_cad_keepout.stl</a>
-        <a href="/server/files/config/krap_cad_keepout.step" download title="CAD keep-out reference">krap_cad_keepout.step</a>
-        <a href="/server/files/config/krap_slicer_orca_volumes.txt" download title="OrcaSlicer collision volumes">krap_slicer_orca_volumes.txt</a>
+        <a data-file="krap_bed_shape.stl" download title="Slicer: Bed shape > Custom">krap_bed_shape.stl</a>
+        <a data-file="krap_bed_model.stl" download title="Slicer: Bed shape > Model">krap_bed_model.stl</a>
+        <a data-file="krap_cad_keepout.stl" download title="CAD keep-out reference">krap_cad_keepout.stl</a>
+        <a data-file="krap_cad_keepout.step" download title="CAD keep-out reference">krap_cad_keepout.step</a>
+        <a data-file="krap_slicer_orca_volumes.txt" download title="OrcaSlicer collision volumes">krap_slicer_orca_volumes.txt</a>
       </div>
     </section>
   </div>
@@ -197,7 +197,7 @@ async function query() {
     throw new Error("Moonraker refused the request (" + res.status + "). Add this computer to trusted_clients in moonraker.conf.");
   if (!res.ok) throw new Error("Moonraker returned " + res.status);
   const st = (await res.json()).result.status;
-  if (!st.krap) throw new Error("KRAP isn't loaded in Klipper. Add [include krap.cfg] and restart.");
+  if (!st.krap) throw new Error("KRAP isn't loaded in Klipper. Add [include krap/krap.cfg] and restart.");
   return st;
 }
 async function gcode(script) {
@@ -216,6 +216,8 @@ async function tick() {
     S = st.krap; TH = st.toolhead || null; EO = st.exclude_object || null;
     BM = st.bed_mesh || null;
     PG = st.krap_purge || null;
+    const base = "/server/files/config/" + (S.files_folder ? S.files_folder.split("/").map(encodeURIComponent).join("/") + "/" : "");
+    document.querySelectorAll("a[data-file]").forEach(el => { const h = base + el.dataset.file; if (el.getAttribute("href") !== h) el.setAttribute("href", h); });
     showMsg(S.error ? "KRAP plan error: " + S.error : "");
     render();
     renderHeightmap();
@@ -829,7 +831,7 @@ $("exportBtn").addEventListener("click", async () => {
   $("exportNote").textContent = "exporting…";
   try {
     await gcode("KRAP_EXPORT");
-    $("exportNote").textContent = "saved to your config folder";
+    $("exportNote").textContent = "saved to " + (S && S.files_folder ? S.files_folder + "/ in " : "") + "your config folder";
     $("exportLinks").style.display = "flex";
   } catch (e) { $("exportNote").textContent = "failed: " + e.message; }
 });

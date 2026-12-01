@@ -605,8 +605,14 @@ class KrapPurge:
                 "KRAP: shape svg needs svg_file in [krap_purge]")
         path = os.path.expanduser(self.svg_file)
         if not os.path.isabs(path):
-            cfg = self.printer.get_start_args().get("config_file", "")
-            path = os.path.join(os.path.dirname(cfg), path)
+            # relative to the KRAP folder, or else the config folder
+            cfg = os.path.dirname(
+                self.printer.get_start_args().get("config_file", ""))
+            krap = self.printer.lookup_object("krap", None)
+            here = [getattr(krap, "data_dir", None), cfg]
+            path = next((os.path.join(d, path) for d in here
+                         if d and os.path.exists(os.path.join(d, path))),
+                        os.path.join(cfg, path))
         mtime = os.path.getmtime(path) if os.path.exists(path) else None
         if self._svg_cache is None or self._svg_cache[0] != (path, mtime):
             try:
