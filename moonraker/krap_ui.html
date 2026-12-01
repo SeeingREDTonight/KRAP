@@ -375,7 +375,9 @@ function renderSide() {
       }).filter(Boolean).join(" · ");
       const badge = z.enforce === "printing"
         ? ` <span class="chip" style="font-size:10.5px;padding:1px 7px;border-color:rgba(255,179,71,.5);color:#ffb347">while printing${S.printing_guard ? " · enforced now" : " · not now"}</span>` : "";
-      return `<div class="zone"><div class="grow"><div class="nm">${esc(n)}${badge}</div><div class="bd">${parts}</div></div>
+      const pbadge = z.probing === "allow"
+        ? ` <span class="chip" style="font-size:10.5px;padding:1px 7px;border-color:rgba(77,212,255,.5);color:#4dd4ff" title="Bed mesh and QGL don't plan around this zone, and it doesn't block their moves">probing passes over</span>` : "";
+      return `<div class="zone"><div class="grow"><div class="nm">${esc(n)}${badge}${pbadge}</div><div class="bd">${parts}</div></div>
         <label class="tog" title="Enforce ${esc(n)}"><input type="checkbox" data-zone="${esc(n)}" ${z.enabled ? "checked" : ""}><span></span></label></div>`;
     }).join("") : `<div class="muted">No [krap_redzone] sections configured.</div>`;
     $("zones").querySelectorAll("input[data-zone]").forEach(cb => cb.addEventListener("change", () => setZone(cb, cb.dataset.zone)));

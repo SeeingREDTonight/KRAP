@@ -238,6 +238,7 @@ x_min: 148.5    # left edge:  168.5 - 20
 x_max: 188.5    # right edge: 168.5 + 20
 y_max: 10       # back edge; no y_min, so it runs to the front of the machine
 enforce: printing
+probing: allow  # optional: let bed mesh and QGL pass over it (see below)
 ```
 
 To measure one, find each edge in turn as in the steps above. Line up in front of or beside the wiper, then jog towards it on one axis at a time: towards it in X from the left (gives `x_min`), from the right (`x_max`), and towards the front in Y from behind it (`y_max`).
@@ -252,9 +253,32 @@ Some things should only be off-limits to the print itself. A wiper is the obviou
 Things to know:
 
 - **A wipe inside `PRINT_START` is blocked.** The print is already running when the slicer's start code calls it. Do the wipe before starting the print, or after a `PAUSE`.
-- **Mesh and QGL planning still avoid the zone**, because they usually run inside `PRINT_START`, while the zone is enforced.
+- **Mesh and QGL planning still avoid the zone** by default, because they usually run inside `PRINT_START`, while the zone is enforced. If the probe can pass over it, use `probing: allow` (below).
 - The KRAP page draws these zones in amber, hatched while they're enforced and dashed while they aren't, and `KRAP_ZONES` and `KRAP_TEST` say whether they apply right now.
 - They rely on `print_stats`, which Klipper only has with `[virtual_sdcard]`. Without it, printing-only zones are never enforced.
+
+### Letting the probe pass over a zone
+
+Many wipers are low enough that the toolhead clears them at probing height. By default, bed mesh and QGL still plan around every zone: the mesh scans around it and fills in the points it can't reach. Add `probing: allow` to a zone and:
+
+- **mesh and QGL planning ignore it**, so the mesh measures the bed over it;
+- **it doesn't block moves while KRAP runs a bed mesh or QGL**, even during a print;
+- **it still blocks everything else**, including the print itself if it's a printing-only zone.
+
+```ini
+[krap_redzone wiper]
+x_min: 148.5
+x_max: 188.5
+y_max: 10
+enforce: printing
+probing: allow
+```
+
+**Only use it if the toolhead really clears the obstacle** at your probing height: `horizontal_move_z` in `[bed_mesh]` and `[quad_gantry_level]`, and the scan height for scanning probes. Check by moving the nozzle over it at that height before trusting it. The exemption covers `BED_MESH_CALIBRATE` (when `override_bed_mesh` is on), `KRAP_MESH` and `QUAD_GANTRY_LEVEL`.
+
+### Scanning around obstacles
+
+A continuous scan doesn't have to give up on rows an obstacle cuts in two. Where a zone sits in the middle of an edge, like a wiper, KRAP scans the stretch on one side, detours around the zone along a clear row, scans the other side, then carries on. Only the points the probe truly can't reach are filled in. This works for Beacon scans and for `rapid_scan` probes.
 
 ### Obstacles that are only low down
 
@@ -308,6 +332,7 @@ x_max: 19
 y_max: 27
 #z_min / z_max            # leave out = every height
 #enforce: always          # or "printing": only while a print is running
+#probing: avoid           # or "allow": bed mesh and QGL may pass over it
 #enabled: True            # start disabled with False
 ```
 

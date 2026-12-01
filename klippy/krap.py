@@ -63,7 +63,8 @@ def parse_zone(config):
 class Box:
     """Open axis-aligned box: its faces are the last allowed positions."""
 
-    def __init__(self, name, lo, hi, enabled=True, enforce="always"):
+    def __init__(self, name, lo, hi, enabled=True, enforce="always",
+                 probing="avoid"):
         self.name = name
         self.cfg_lo, self.cfg_hi = tuple(lo), tuple(hi)
         self.lo, self.hi = self.cfg_lo, self.cfg_hi
@@ -71,6 +72,10 @@ class Box:
         # "always", or "printing": only while a print is actively running
         # (not standby or paused), e.g. a nozzle wiper
         self.enforce = enforce
+        # "avoid": mesh and QGL plan around it. "allow": they ignore it and
+        # it doesn't block moves while KRAP runs a mesh or QGL (a low wiper
+        # the probe can pass over)
+        self.probing = probing
 
     def apply_margin(self, margin):
         self.lo = tuple(v - margin for v in self.cfg_lo)
@@ -118,7 +123,8 @@ class Box:
                         if (self.lo[i], self.hi[i]) != (-INF, INF))
 
     def get_status(self, eventtime=None):
-        st = {"enabled": self.enabled, "enforce": self.enforce}
+        st = {"enabled": self.enabled, "enforce": self.enforce,
+              "probing": self.probing}
         for i, a in enumerate(AXES):
             # None instead of inf so Moonraker can JSON-encode it
             st[a + "_min"] = None if self.lo[i] == -INF else self.lo[i]
@@ -892,6 +898,8 @@ class KRAP:
         # off by default: nothing is recorded unless the owner opts in
         self.qgl_log = config.getboolean("qgl_log", False)
         self.print_stats = None
+        self._probing = 0               # >0 while KRAP runs a mesh or QGL
+        self._probing_wrapped = set()
         self.qgl_file = config.get("qgl_data_file", None)
         if self.qgl_file is None:
             try:
@@ -1025,12 +1033,32 @@ class KRAP:
             self._wrap_bed_mesh()
         if self.qgl_log:
             self._wrap_qgl()
+        if any(z.probing == "allow" for z in self.zones.values()):
+            self._wrap_probing("QUAD_GANTRY_LEVEL")
         self.print_stats = self.printer.lookup_object("print_stats", None)
         if self.print_stats is None and any(
                 z.enforce == "printing" for z in self.zones.values()):
             logging.warning("KRAP: no print_stats ([virtual_sdcard]):"
                             " 'enforce: printing' zones are never enforced")
         self._refresh_plan()
+
+    def _wrap_probing(self, name):
+        """While this command runs, "probing: allow" zones don't block."""
+        if name in self._probing_wrapped:
+            return
+        orig = self.gcode.register_command(name, None)
+        if orig is None:
+            return
+        self._probing_wrapped.add(name)
+
+        def cmd(gcmd):
+            self._probing += 1
+            try:
+                orig(gcmd)
+            finally:
+                self._probing -= 1
+        self.gcode.register_command(
+            name, cmd, desc=getattr(self.gcode, "gcode_help", {}).get(name))
 
     # ---- slope-filled point masks (for the heightmap preview) -------------
     @staticmethod
@@ -1270,10 +1298,11 @@ class KRAP:
         self.zones[zone.name] = zone
 
     def _zone_list(self):
-        """Zones the planner (mesh, QGL) avoids: all of them, printing-only
-        ones included, because meshing and QGL usually run inside
-        PRINT_START, while the print is already running."""
-        return list(self.zones.values())
+        """Zones the planner (mesh, QGL) avoids: every zone except those
+        set to "probing: allow". Printing-only zones count too, because
+        meshing and QGL usually run inside PRINT_START, while the print is
+        already running."""
+        return [z for z in self.zones.values() if z.probing == "avoid"]
 
     def _printing_guard(self):
         """True when "enforce: printing" zones apply right now: only while
@@ -1294,6 +1323,8 @@ class KRAP:
         idle_hit = None
         for z in self.zones.values():
             if not z.enabled or not z.blocks(start, end):
+                continue
+            if z.probing == "allow" and self._probing > 0:
                 continue
             if z.enforce == "always":
                 return z, None
@@ -1404,7 +1435,7 @@ class KRAP:
                     "full_mesh_path": [[round(x + xo, 3), round(y + yo, 3)]
                                        for x, y in path],
                     "full_mesh_rect": grid.rect.as_list(),
-                    "full_mesh_rows": [len(rows),
+                    "full_mesh_rows": [len({r[0] for r in rows}),
                                        sorted({i1 - i0 + 1
                                                for _j, i0, i1 in rows})],
                     "full_mesh_coverage": round(
@@ -1467,6 +1498,8 @@ class KRAP:
             if z.enforce == "printing":
                 mode = " (while printing: %s)" % ("enforced now" if guard
                                                   else "not now")
+            if z.probing == "allow":
+                mode += " (mesh/QGL may pass over it)"
             lines.append("  %s [%s] %s%s" % (z.name, "on" if z.enabled
                                               else "off", z.describe(), mode))
 
@@ -1658,9 +1691,12 @@ class KRAP:
         def seg_clear(x0, x1, y):
             r = Rect(x0, y, x1, y)
             return not any(r.overlaps(o) for o in obstacles)
-        rows = []
+
+        # every clear stretch of every row (an island obstacle, e.g. a
+        # wiper, splits a row in two)
+        row_ints = []
         for j, y in enumerate(grid.ys):
-            best, start = None, None
+            ints, start = [], None
             for i in range(grid.nx + 1):
                 ok = (i < grid.nx and seg_clear(grid.xs[i], grid.xs[i], y)
                       and (start is None
@@ -1668,36 +1704,102 @@ class KRAP:
                 if ok and start is None:
                     start = i
                 elif not ok and start is not None:
-                    if best is None or i - 1 - start > best[1] - best[0]:
-                        best = (start, i - 1)
+                    if i - 1 - start + 1 >= 2:
+                        ints.append((start, i - 1))
                     start = None
                     if i < grid.nx and seg_clear(grid.xs[i], grid.xs[i], y):
                         start = i
-            if best and best[1] - best[0] + 1 >= 3:
-                rows.append((j, best[0], best[1]))
+            row_ints.append(ints)
+        # blocks: stretches stacked in consecutive rows, one per gap layout
+        # (boustrophedon cells); a block is scanned as one zigzag
+        blocks, open_ = [], []
+        for j, ints in enumerate(row_ints):
+            same = (len(ints) == len(open_) and ints and all(
+                a[0] <= b[1] and b[0] <= a[1]
+                for a, b in zip(ints, [blk[-1][1:] for blk in open_])))
+            if not same:
+                blocks.extend(open_)
+                open_ = [[] for _ in ints]
+            for blk, (i0, i1) in zip(open_, ints):
+                blk.append((j, i0, i1))
+        blocks.extend(open_)
+        blocks = [b for b in blocks if b]
+        rows = [r for b in blocks for r in b]
         if len(rows) < 3:
             return None
         xo, yo = self.machine.offset
         os = self.machine.overscan
         zl = [z for z in zones if z.enabled]
+
+        def clear_route(pts):
+            return (all(self.planner.nozzle_ok(zl, p) for p in pts[1:])
+                    and not any(find_hit(zl, pts[k], pts[k + 1], 2)
+                                for k in range(len(pts) - 1)))
+        # nozzle Ys of the clear rows: candidate lanes for detours
+        lanes = sorted({grid.ys[j] - yo for j, ints in enumerate(row_ints)
+                        if ints})
+
+        def connect(a, b):
+            """Shortest zone-free route a -> b: straight, L-shaped, or out
+            to a clear lane, along it, and back (around an obstacle)."""
+            cands = [[b], [(a[0], b[1]), b], [(b[0], a[1]), b]]
+            cands += [[(a[0], ly), (b[0], ly), b] for ly in lanes]
+            best = None
+            for route in cands:
+                pts = [a] + route
+                if clear_route(pts):
+                    ln = sum(math.hypot(pts[k + 1][0] - pts[k][0],
+                                        pts[k + 1][1] - pts[k][1])
+                             for k in range(len(pts) - 1))
+                    if best is None or ln < best[0]:
+                        best = (ln, route)
+            return None if best is None else best[1]
+
+        def legs(blk, rev_rows, first_ltr):
+            seq = list(reversed(blk)) if rev_rows else list(blk)
+            out = []
+            for n, (j, i0, i1) in enumerate(seq):
+                y = grid.ys[j] - yo
+                a, b = grid.xs[i0] - xo - os, grid.xs[i1] - xo + os
+                ltr = first_ltr if n % 2 == 0 else not first_ltr
+                out.append(((a, y), (b, y)) if ltr else ((b, y), (a, y)))
+            return out
         path, prev = [], None
-        for n, (j, i0, i1) in enumerate(rows):
-            y = grid.ys[j] - yo
-            a, b = grid.xs[i0] - xo - os, grid.xs[i1] - xo + os
-            start, end = ((a, y), (b, y)) if n % 2 == 0 else ((b, y), (a, y))
-            if prev is not None:
-                for route in ([start], [(prev[0], start[1]), start],
-                              [(start[0], prev[1]), start]):
-                    pts = [prev] + route
-                    if all(self.planner.nozzle_ok(zl, p) for p in route) \
-                            and not any(find_hit(zl, pts[k], pts[k + 1], 2)
-                                        for k in range(len(pts) - 1)):
-                        path.extend(route[:-1])
+        todo = list(blocks)
+        while todo:
+            # front-most blocks first; among those, the nearest corner to
+            # enter by that a zone-free route reaches
+            j0 = min(b[0][0] for b in todo)
+            front = [b for b in todo if b[0][0] == j0]
+            choice = None
+            for pool in (front, todo):
+                opts = []
+                for cand in pool:
+                    for rr in (False, True):
+                        for ltr in (True, False):
+                            lg = legs(cand, rr, ltr)
+                            d = 0. if prev is None else math.hypot(
+                                lg[0][0][0] - prev[0], lg[0][0][1] - prev[1])
+                            opts.append((d, cand[0][1], rr, not ltr, cand, lg))
+                opts.sort(key=lambda t: t[:4])
+                for _d, _i, _rr, _l, cand, lg in opts:
+                    if prev is None or connect(prev, lg[0][0]) is not None:
+                        choice = (cand, [lg])
                         break
-                else:
-                    return None
-            path.extend([start, end])
-            prev = end
+                if choice:
+                    break
+            if choice is None:
+                return None
+            blk, options = choice
+            todo.remove(blk)
+            for n, (start, end) in enumerate(options[0]):
+                if prev is not None:
+                    route = connect(prev, start)
+                    if route is None:
+                        return None
+                    path.extend(route[:-1])
+                path.extend([start, end])
+                prev = end
         reached = [[False] * grid.nx for _ in range(grid.ny)]
         for j, i0, i1 in rows:
             for i in range(i0, i1 + 1):
@@ -1737,7 +1839,8 @@ class KRAP:
         widths = sorted({i1 - i0 + 1 for _j, i0, i1 in rows})
         gcmd.respond_info(
             "KRAP: continuous mesh, %d rows (%s points wide), %d of %d points"
-            " on the path" % (len(rows), "/".join(map(str, widths)),
+            " on the path" % (len({r[0] for r in rows}),
+                              "/".join(map(str, widths)),
                               n_reached, grid.nx * grid.ny))
         orig_matrix = helper._generate_matrix
 
@@ -1822,40 +1925,98 @@ class KRAP:
         rows = {}
         for idx, (x, y) in enumerate(points):
             rows.setdefault(round(y, 3), []).append((x, y, idx))
-        kept = []
+        # every clear stretch of every row (an island obstacle such as a
+        # wiper splits a row), grouped into blocks of stacked stretches
+        row_st = []
         for y in sorted(rows):
             row = sorted(rows[y])
-            best, cur = None, []
-            for k, (x, yy, idx) in enumerate(row):
+            sts, cur = [], []
+            for x, yy, idx in row:
                 ok = seg_clear((x, yy), (x, yy))
-                if ok and cur and not seg_clear(
-                        (cur[-1][0], cur[-1][1]), (x, yy)):
-                    ok_cont = False
-                else:
-                    ok_cont = True
-                if ok and ok_cont:
+                if ok and cur and not seg_clear((cur[-1][0], cur[-1][1]),
+                                                (x, yy)):
+                    sts.append(cur)
+                    cur = []
+                if ok:
                     cur.append((x, yy, idx))
-                else:
-                    if cur and (best is None or len(cur) > len(best)):
-                        best = cur
-                    cur = [(x, yy, idx)] if ok else []
-            if cur and (best is None or len(cur) > len(best)):
-                best = cur
-            if best:
-                kept.append(best)
-        if not kept:
+                elif cur:
+                    sts.append(cur)
+                    cur = []
+            if cur:
+                sts.append(cur)
+            row_st.append(sts)
+        blocks, open_ = [], []
+        for sts in row_st:
+            same = (len(sts) == len(open_) and sts and all(
+                a[0][0] <= b[-1][-1][0] and b[-1][0][0] <= a[-1][0]
+                for a, b in zip(sts, open_)))
+            if not same:
+                blocks.extend(open_)
+                open_ = [[] for _ in sts]
+            for blk, st in zip(open_, sts):
+                blk.append(st)
+        blocks.extend(b for b in open_ if b)
+        blocks = [b for b in blocks if b]
+        if not blocks:
             return None
+        lanes = sorted({sts[0][0][1] for sts in row_st if sts})
         path, order, reached, prev = [], [], set(), None
 
         def route(a, b):
-            for r in ([b], [(a[0], b[1]), b], [(b[0], a[1]), b]):
+            """Shortest zone-free route a -> b: straight, L-shaped, or out
+            to a clear row, along it and back (around an obstacle)."""
+            cands = [[b], [(a[0], b[1]), b], [(b[0], a[1]), b]]
+            cands += [[(a[0], ly), (b[0], ly), b] for ly in lanes]
+            best = None
+            for r in cands:
                 pts = [a] + r
                 if all(move_clear(pts[k], pts[k + 1])
                        for k in range(len(pts) - 1)):
-                    return r
-            return None
-        for n, row in enumerate(kept):
-            pts = row if n % 2 == 0 else list(reversed(row))
+                    ln = sum(math.hypot(pts[k + 1][0] - pts[k][0],
+                                        pts[k + 1][1] - pts[k][1])
+                             for k in range(len(pts) - 1))
+                    if best is None or ln < best[0]:
+                        best = (ln, r)
+            return None if best is None else best[1]
+
+        def seq(blk, rev_rows, first_ltr):
+            out = []
+            for n, st in enumerate(reversed(blk) if rev_rows else blk):
+                ltr = first_ltr if n % 2 == 0 else not first_ltr
+                out.append(st if ltr else list(reversed(st)))
+            return out
+        todo = list(blocks)
+        stretches = []
+        cursor = None
+        while todo:
+            front_y = min(b[0][0][1] for b in todo)
+            front = [b for b in todo if b[0][0][1] == front_y]
+            choice = None
+            for pool in (front, todo):
+                opts = []
+                for cand in pool:
+                    for rr in (False, True):
+                        for ltr in (True, False):
+                            sq = seq(cand, rr, ltr)
+                            p0 = (sq[0][0][0], sq[0][0][1])
+                            d = 0. if cursor is None else math.hypot(
+                                p0[0] - cursor[0], p0[1] - cursor[1])
+                            opts.append((d, sq[0][0][0], rr, not ltr,
+                                         id(cand), cand, sq))
+                opts.sort(key=lambda t: t[:5])
+                for o in opts:
+                    p0 = (o[6][0][0][0], o[6][0][0][1])
+                    if cursor is None or route(cursor, p0) is not None:
+                        choice = (o[5], o[6])
+                        break
+                if choice:
+                    break
+            if choice is None:
+                return None
+            todo.remove(choice[0])
+            stretches.extend(choice[1])
+            cursor = (choice[1][-1][-1][0], choice[1][-1][-1][1])
+        for pts in stretches:
             first, last = (pts[0][0], pts[0][1]), (pts[-1][0], pts[-1][1])
             step = 1. if pts[-1][0] >= pts[0][0] else -1.
             lead = (first[0] - step * ovs, first[1]) if ovs else first
@@ -2272,6 +2433,14 @@ class KRAP:
         self.gcode.run_script_from_command(cmd)
 
     def _run_mesh(self, gcmd):
+        # zones set to "probing: allow" don't block the mesh's moves
+        self._probing += 1
+        try:
+            return self._run_mesh_inner(gcmd)
+        finally:
+            self._probing -= 1
+
+    def _run_mesh_inner(self, gcmd):
         params = gcmd.get_command_parameters()
         # round beds and a disabled KRAP go through untouched
         if not self.enabled or "MESH_RADIUS" in params:
