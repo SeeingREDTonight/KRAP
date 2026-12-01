@@ -63,6 +63,8 @@ this folder; case configs live in `cases/` and start with `[include ../base_core
 - `("pass", text)`: the same, and `text` is in the log;
 - `("fail", text)`: klippy exits non-zero, and the first G-code error it reports contains
   `text`;
+- `("fail", text, forbidden)`: the same, and that first error doesn't contain `forbidden` (a
+  non-empty string), such as a refusal at `G28` that must not be the backstop's;
 - a dict from a tree-name prefix (`"mainline"`, `"kalico"`, `"kalico-main"`) to one of those
   or to `"skip"`, which skips that tree without starting klippy (for an option one tree doesn't
   know, such as Kalico's `use_sensorless_homing` on mainline). The longest prefix that matches

@@ -1,4 +1,4 @@
-import pytest, fakes, krap
+import collections, copy, types, pytest, fakes, krap
 
 def test_homing_defaults():
     k, _ = fakes.make_krap(fakes.BASE_INI)
@@ -142,4 +142,134 @@ def test_home_rails_begin_clears_a_stale_axis():                   # chat P2
     k, p, th = homed_krap([POST], (40, 100, 5))
     k._xy_home_axis = 0
     p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[2]])  # a Z home
+    assert k._xy_home_axis is None
+
+# ---- the check at G28 ------------------------------------------------------
+SensorlessInfo = collections.namedtuple(
+    "SensorlessInfo", fakes.HomingInfoKalico._fields + ("use_sensorless_homing",))
+
+class SensorlessRail(fakes.FakeRail):
+    """A Kalico rail homed with use_sensorless_homing: real Kalico then ends
+    the home retract_dist off the endstop (fakes.simulate_home does too)."""
+    def get_homing_info(self):
+        return SensorlessInfo(*fakes.FakeRail.get_homing_info(self),
+                              use_sensorless_homing=True)
+
+def sensorless_kalico_rails():
+    rails = fakes.default_rails(kalico=True)
+    rails[0] = SensorlessRail("x", 0., 0., 250., 60., False, kalico=True)
+    return rails
+
+class BaseG28:
+    """The G28 under KRAP's wrapper: records each call. With
+    raise_after_begin set it starts a Y home and then fails, as a home that
+    errors part-way does."""
+    def __init__(self, printer):
+        self.printer, self.calls, self.raise_after_begin = printer, [], False
+
+    def __call__(self, gcmd):
+        self.calls.append(gcmd)
+        if self.raise_after_begin:
+            rails = self.printer.lookup_object("toolhead").get_kinematics().rails
+            self.printer.send_event("homing:home_rails_begin", None, [rails[1]])
+            raise self.printer.command_error("base failed")
+
+def g28_krap(zones, pos, homed="xyz", ini=fakes.BASE_INI, extra_objects=(), kalico_rails=False):
+    """fakes.make_krap with before_ready that: adds each (name, obj) in extra_objects; registers
+    `base`, a recording callable (.calls list; when .raise_after_begin is set it sends
+    homing:home_rails_begin for the Y rail and then raises command_error("base failed")),
+    as "G28", or as "G28.1" with a pass-through macro handler as "G28" when a
+    ("gcode_macro G28", obj) is given. kalico_rails swaps in FakeRail(..., kalico=True) rails.
+    Then sets the position and homed axes like homed_krap. Returns (k, p, th, base)."""
+    held = {}
+
+    def before_ready(p):
+        for name, obj in extra_objects:
+            p.add_object(name, obj)
+        gc = p.lookup_object("gcode")
+        base = held["base"] = BaseG28(p)
+        if any(name == "gcode_macro G28" for name, _ in extra_objects):
+            gc.register_command("G28.1", base)
+            gc.register_command("G28", lambda gcmd: gc.run_script_from_command(
+                " ".join(["G28.1"] + ["%s%s" % kv for kv in
+                                      gcmd.get_command_parameters().items()])))
+        else:
+            gc.register_command("G28", base)
+
+    # KRAP gets copies: KRAP_SET ENABLE=0 must not switch off the shared POST
+    k, p = fakes.make_krap(ini, zones=[copy.copy(z) for z in zones], before_ready=before_ready,
+                           rails=sensorless_kalico_rails() if kalico_rails else None)
+    th = p.lookup_object("toolhead"); th.position[:3] = list(pos); th.get_kinematics().homed = set(homed)
+    return k, p, th, held["base"]
+
+def test_g28_axes_counts_parameters_with_values():            # Review Focus 4
+    p = fakes.FakePrinter()
+    assert krap.g28_axes(fakes.FakeGCmd(p, {})) == "xyz"
+    assert krap.g28_axes(fakes.FakeGCmd(p, {"Y": ""})) == "y"
+    assert krap.g28_axes(fakes.FakeGCmd(p, {"X": "0", "Y": "0"})) == "xy"
+
+def test_g28_plan():
+    assert krap.g28_plan("xyz", "xyz", False) == [(0, 1, "known"), (1, 0, "earlier")]
+    assert krap.g28_plan("y", "xyz", False) == [(1, 0, "known")]
+    assert krap.g28_plan("xyz", "", False) == [(0, 1, "unknown"), (1, 0, "earlier")]
+    assert krap.g28_plan("xy", "", True) == [(1, 0, "unknown"), (0, 1, "earlier")]
+    assert krap.g28_plan("x", "xy", False) == [(0, 1, "known")]
+
+def test_g28_refuses_known_cross_before_anything_moves():
+    k, p, th, base = g28_krap([POST], (100, 100, 5))
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert str(e.value) == ("KRAP: homing Y at X100.00 would cross red zone 'post' (X60.00..150.00); "
+        "move X out of that range first, or set homing_clearance: move with homing_clearance_axes: y")
+    assert base.calls == [] and th.moves == []
+
+def test_bare_g28_on_homed_printer_is_left_to_the_backstop():   # chat F1
+    k, p, th, base = g28_krap([POST], (98, 100, 5))
+    p.lookup_object("gcode").run_script_from_command("G28")
+    assert len(base.calls) == 1
+
+def test_no_zones_no_wrapper():
+    k, p, th, base = g28_krap([], (98, 100, 5))
+    assert p.lookup_object("gcode").ready_gcode_handlers["G28"] is base
+
+def test_wraps_renamed_command_of_g28_macro():
+    macro = types.SimpleNamespace(alias="G28", rename_existing="G28.1")
+    k, p, th, base = g28_krap([POST], (100, 100, 5), extra_objects=[("gcode_macro G28", macro)])
+    # g28_krap registers base as G28.1 and a macro handler as G28 when a macro is given
+    assert p.lookup_object("gcode").ready_gcode_handlers["G28.1"] is not base
+    with pytest.raises(p.command_error):
+        p.lookup_object("gcode").run_script_from_command("G28.1 Y")
+
+def test_override_outer_not_judged_inner_judged():
+    ov = types.SimpleNamespace(in_script=False, axes="XYZ")
+    k, p, th, base = g28_krap([POST], (100, 100, 5), extra_objects=[("homing_override", ov)])
+    p.lookup_object("gcode").run_script_from_command("G28 Y")      # outer: passed through
+    ov.in_script = True
+    with pytest.raises(p.command_error):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")  # inner: judged
+
+def test_override_that_wont_script_is_judged():                    # chat R4
+    ov = types.SimpleNamespace(in_script=False, axes="Z")
+    k, p, th, base = g28_krap([POST], (100, 100, 5), extra_objects=[("homing_override", ov)])
+    with pytest.raises(p.command_error):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+
+def test_disabled_zone_is_not_judged_at_g28():                     # Review Focus 2
+    k, p, th, base = g28_krap([POST], (100, 100, 5))
+    p.lookup_object("gcode").run_script_from_command("KRAP_SET ENABLE=0 ZONE=post")
+    p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert len(base.calls) == 1
+
+def test_another_wrapper_on_top_still_judged():                    # Review Focus 1
+    k, p, th, base = g28_krap([POST], (100, 100, 5))
+    gc = p.lookup_object("gcode"); inner = gc.register_command("G28", None)
+    gc.register_command("G28", lambda gcmd: inner(gcmd))
+    with pytest.raises(p.command_error):
+        gc.run_script_from_command("G28 Y")
+
+def test_flag_cleared_after_g28_even_on_error():
+    k, p, th, base = g28_krap([POST], (40, 100, 5))
+    base.raise_after_begin = True        # base sends home_rails_begin for Y, then raises
+    with pytest.raises(p.command_error):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
     assert k._xy_home_axis is None

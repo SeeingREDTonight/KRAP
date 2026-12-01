@@ -32,10 +32,12 @@ TIMEOUT = 120
 #   ("pass", substring)    the same, and the log has substring
 #   ("fail", substring)    klippy exits non-zero and the first G-code error
 #                          it reports contains substring
+#   ("fail", substring, forbidden)
+#                          the same, and that error doesn't contain forbidden
 # or a dict from a tree-name prefix ("mainline", "kalico") to one of those
 # or to "skip" (that tree doesn't run the case: klippy isn't started, e.g.
 # for an option mainline doesn't know); the longest prefix matching the
-# tree's name wins. substring must be a non-empty string.
+# tree's name wins. substring and forbidden must be non-empty strings.
 #
 # A G-code error doesn't end a batch run: klippy sets the exit code and runs
 # the rest of the script, so only the first error says why a case failed.
@@ -72,6 +74,40 @@ CASES = [
     ("fault", "cases/post.cfg",
      ["G28", "G1 X30 Y100 F6000", "KRAP_TEST_BREAK", "G28 Y"],
      ("fail", "the homing check failed (test fault)")),
+    # The check at G28: Y's home at X's known position, refused before
+    # anything moves; a bare G28 homes X first, so Y is left to the backstop.
+    # The backstop's text starts with the same words, so the refusals at G28
+    # also say the error must not be the backstop's.
+    ("refuse_known", "cases/post.cfg",
+     ["G28", "G1 Y100 F6000", "G1 X100 F6000", "G28 Y"],
+     ("fail", "homing Y at X100.00 would cross red zone 'post'",
+      "(the home was stopped")),
+    ("rehome_bare_passes", "cases/post.cfg",
+     ["G28", "G1 Y100 F6000", "G1 X100 F6000", "G28"], "pass"),
+    ("g28_y0", "cases/post.cfg",
+     ["G28", "G1 Y100 F6000", "G1 X100 F6000", "G28 Y0"],
+     ("fail", "homing Y at X100.00 would cross red zone 'post'",
+      "(the home was stopped")),
+    # [safe_z_home] lifts Z to z_hop before Y homes: the check at G28 judges
+    # Y at Z2, inside the low zone, and refuses; the backstop, at Z10 after
+    # the lift, would let the home run
+    ("z_hop_stricter", "cases/z_hop_stricter.cfg",
+     ["G28", "G1 Z2 F600", "G1 X100 Y100 F6000", "G28 Y"],
+     ("fail", "homing Y at X100.00 would cross red zone 'clip'",
+      "(the home was stopped")),
+    # [homing_override]: its script's G28s are judged, not the outer one;
+    # an outer G28 it won't run its script for is judged itself
+    ("override_inner", "cases/override_inner.cfg",
+     ["G28", "G1 X10 Y100 F6000", "G28 Y"], "pass"),
+    ("override_axes_bypass", "cases/override_axes_z.cfg",
+     ["G28 X Y", "G1 Y100 F6000", "G1 X100 F6000", "G28 Y"],
+     ("fail", "homing Y at X100.00", "(the home was stopped")),
+    # a [gcode_macro G28] with rename_existing: the renamed command is judged
+    ("rename_macro", "cases/rename_macro.cfg",
+     ["G28", "G1 X10 Y100 F6000", "G28 Y"], "pass"),
+    ("disabled_zone", "cases/post.cfg",
+     ["G28", "G1 Y100 F6000", "G1 X100 F6000",
+      "KRAP_SET ENABLE=0 ZONE=post", "G28 Y"], "pass"),
 ]
 
 
@@ -133,19 +169,23 @@ def klippy_command(tree):
 
 
 def expectation(expect, tree_name):
-    """(kind, substring or None) for this tree."""
+    """(kind, substring or None, forbidden or None) for this tree."""
     if isinstance(expect, dict):
         keys = [k for k in expect if tree_name.startswith(k)]
         if not keys:
             pytest.fail("the case has no expectation for tree %s" % tree_name)
         expect = expect[max(keys, key=len)]
         if expect == "skip":
-            return "skip", None
+            return "skip", None, None
     if expect == "pass":
-        return "pass", None
+        return "pass", None, None
     if (isinstance(expect, tuple) and len(expect) == 2
             and expect[0] in ("pass", "fail")
             and isinstance(expect[1], str) and expect[1]):
+        return expect[0], expect[1], None
+    if (isinstance(expect, tuple) and len(expect) == 3
+            and expect[0] == "fail"
+            and all(isinstance(s, str) and s for s in expect[1:])):
         return expect
     pytest.fail("bad expectation %r" % (expect,))
 
@@ -178,7 +218,7 @@ def run_klippy(tree, name, cfg, lines, work):
 @pytest.mark.parametrize("tree, case", params())
 def test_batch(tree, case, tmp_path):
     name, cfg, lines, expect = case
-    kind, sub = expectation(expect, tree["name"])
+    kind, sub, forbidden = expectation(expect, tree["name"])
     if kind == "skip":
         pytest.skip("%s: not run on %s (the case skips this tree)"
                     % (name, tree["name"]))
@@ -205,3 +245,7 @@ def test_batch(tree, case, tmp_path):
         assert sub in errors[0], (
             "the first G-code error is %r; expected one with %r\n"
             % (errors[0], sub)) + report
+        if forbidden is not None:
+            assert forbidden not in errors[0], (
+                "the first G-code error is %r; expected one without %r\n"
+                % (errors[0], forbidden)) + report
