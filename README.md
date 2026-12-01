@@ -11,7 +11,7 @@ You describe each obstacle (a motor mount, a bed clip, a doorframe-sized nozzle 
 - **Plans the QGL probe points** so the gantry levels as wide as it safely can.
 - **Fills in your config for you.** Write `krap` instead of numbers in `[bed_mesh]` and `[quad_gantry_level]`, and KRAP puts its planned values there at startup.
 - **Learns your gantry pivot points** from your own QGL runs, so QGL needs fewer passes (optional).
-- **Exports your zones for the slicer**: as OrcaSlicer collision volumes (travel is routed around them), as a bed model that shows them in any slicer, or as a STEP file for CAD.
+- **Exports your zones for the slicer and CAD**: OrcaSlicer collision volumes (travel is routed around them), a custom bed shape that keeps any slicer from printing in them, a bed model that shows them, and keep-out solids for CAD.
 - Adds a **KRAP page to Mainsail** with a live map of the zones, mesh plan, QGL points and toolhead, plus a heightmap that leaves out the filled-in points.
 
 > **Status:** red zones, mesh/QGL planning, placeholders and the Mainsail page are working and in daily use. **Adaptive purging** (the "Purge" in the name) is the next feature and isn't built yet. Until then, the P is silent.
@@ -408,13 +408,16 @@ Logging is **off by default** and stays on your printer. Data is kept in `krap_q
 
 KRAP stops a bad move at the printer, which saves the hardware but fails the print. Giving the slicer the same zones means it never plans that move in the first place.
 
-Run `KRAP_EXPORT`, or press **Export bed model + STEP** on the KRAP page. It writes three files to your config folder, which you can download from Mainsail's file manager or the links on the page:
+Run `KRAP_EXPORT`, or press **Export files** on the KRAP page. It writes these to your config folder, where you can download them from Mainsail's file manager or the links on the page:
 
 | File | Use it for |
 |---|---|
-| `krap_zones_orca.txt` | **OrcaSlicer 2.5+**: paste into Printer settings → Basic information → Printable space → **Toolhead collision volumes** (Advanced mode). Orca routes travel moves around them, cuts brims and supports back, and won't let you place a model in one. |
-| `krap_bed_model.stl` | **any slicer**, as a picture of the zones: Printer settings → Bed shape → **Model**. It's a plate the size of your bed with a block on each zone, and it lines itself up with the bed. Visual only: the slicer doesn't avoid it. |
-| `krap_zones.step` | CAD: one named solid per zone in printer coordinates, for designing parts around the obstacles |
+| `krap_slicer_orca_volumes.txt` | **OrcaSlicer 2.5+**: paste into Printer settings → Basic information → Printable space → **Toolhead collision volumes** (Advanced mode). Orca routes travel moves around them, cuts brims and supports back, and won't let you place a model in one. |
+| `krap_bed_shape.stl` | **Any slicer, custom bed shape**: Printer settings → Bed shape → Shape: **Custom**. The bed outline with each zone cut out as a notch, in printer coordinates. The slicer won't let a model sit in a notch or print there. Travel moves aren't rerouted. |
+| `krap_bed_model.stl` | **Any slicer, custom bed model**: Printer settings → Bed shape → **Model**. A plate the size of your bed with a block on each zone, centred so it lines itself up. Visual only. |
+| `krap_cad_keepout.stl` / `krap_cad_keepout.step` | **CAD keep-out reference**: one solid per zone, in printer coordinates, from Z0 to the top of the Z travel, for designing parts around the obstacles. |
+
+Shape and model work together: load the shape to keep prints out of the zones, and the model to see them.
 
 **Don't import the zones as a model.** Slicers move imported models to the middle of the bed and would try to print them. Use the collision-volume text or the bed model as described.
 
@@ -426,10 +429,11 @@ How zones are exported:
 
 - **Margin included:** the boxes are the shape KRAP actually enforces.
 - **Open-ended sides are cut at the travel limits.** A zone with only `x_max` and `y_max` becomes a box from the corner of the machine. A zone with no Z limits runs from Z0 to the top of the Z travel, which Orca writes as a full-height volume.
+- **The bed shape can only notch zones that reach the bed edge.** Slicers use just the outer outline, so a zone in the middle of the bed would be a hole. `KRAP_EXPORT` lists any zone it had to leave out. If zones split the bed into separate pieces, the shape is the largest piece.
 - Zones you've switched off (`enabled: False` or `KRAP_SET`) are left out.
 - **Printing-only zones are included.** Slicer volumes only apply to the print, which is exactly when those zones are enforced.
 
-Slicers in the PrusaSlicer family (PrusaSlicer, SuperSlicer, preFlight) have no keep-out feature, so the bed model is the best they can do. KRAP still enforces the zones at the printer.
+Slicers in the PrusaSlicer family (PrusaSlicer, SuperSlicer, preFlight) have no separate keep-out feature, so the bed shape does that job there. Tested in preFlight: a model placed in a notch won't slice. KRAP still enforces the zones at the printer.
 
 Orca doesn't check moves inside firmware macros such as `PRINT_START`. That's still KRAP's job.
 
@@ -442,7 +446,7 @@ Open **KRAP** in Mainsail's sidebar, or go to `http://<printer>/server/krap`.
 - **Map:** travel, bed, probe reach, red zones, the planned mesh (scan path or scan rectangles, with filled-in points marked), the last mesh, QGL points (nozzle and probe), print objects and the toolhead, live. Hover for coordinates and whether that spot is blocked.
 - **Red zones:** turn zones on and off without a restart. Turning one off asks for confirmation.
 - **Machine / Mesh plan / QGL points:** what KRAP planned and where each value came from, with ready-to-paste config.
-- **Slicer export:** the zones as OrcaSlicer collision volumes, ready to copy, and a button that writes the bed model and STEP files.
+- **Slicer export:** the zones as OrcaSlicer collision volumes, ready to copy, and a button that writes the bed shape, bed model and CAD files.
 - **Heightmap:** the loaded mesh profile, top-down, with the slope-filled points left out. The colour scale and the range only use measured points. Hover for values; tick the box to show the filled points hatched.
 
 ![Heightmap with filled points shown](docs/heightmap.png)
@@ -462,7 +466,7 @@ The page only uses Moonraker's normal printer API. If it says Moonraker refused 
 | `KRAP_MESH [ADAPTIVE=1] [...]` | red-zone-safe mesh; the same as `BED_MESH_CALIBRATE` when `override_bed_mesh` is on |
 | `KRAP_QGL_CORNERS [APPLY=1] [RESET=1]` | fit the QGL gantry corners from logged runs; apply them, or clear the data |
 | `KRAP_QGL_LOG [COUNT=n]` | recent QGL runs and the Z motor slack check |
-| `KRAP_EXPORT` | write the zones as OrcaSlicer collision volumes, a slicer bed model (STL) and STEP into the config folder |
+| `KRAP_EXPORT` | write the zones as OrcaSlicer collision volumes, a slicer bed shape and bed model, and CAD keep-out files into the config folder |
 
 ---
 
@@ -486,7 +490,7 @@ This removes the links, the git excludes and the sidebar entry. It deliberately 
 
 - remove `[include krap.cfg]` from `printer.cfg`, and replace any `krap` placeholders with numbers **first**, or Klipper won't start;
 - remove `[krap_ui]` and `[update_manager krap]` from `moonraker.conf`;
-- delete `krap.cfg`, `krap_qgl.json`, `krap_mesh.json`, the `krap_zones.*` and `krap_bed_model.stl` export files and `~/KRAP` if you like.
+- delete `krap.cfg`, `krap_qgl.json`, `krap_mesh.json`, the export files (`krap_bed_shape.stl`, `krap_bed_model.stl`, `krap_cad_keepout.*`, `krap_slicer_orca_volumes.txt`) and `~/KRAP` if you like.
 
 ---
 

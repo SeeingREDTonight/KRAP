@@ -796,7 +796,136 @@ def to_bed_model(boxes, bed, height=10.0, plate=1.0):
         top = min(height, hi[2])
         if x1 - x0 > 1e-6 and y1 - y0 > 1e-6 and top > max(lo[2], 0.) + 1e-6:
             solids.append((name, (x0, y0, max(lo[2], 0.)), (x1, y1, top), e))
-    return to_stl(solids, title="KRAP bed model")
+    return to_stl(solids, title="KRAP: slicer custom BED MODEL (centred on"
+                                " the bed)")
+
+
+def bed_outline(boxes, bed):
+    """Bed outline with the zones cut out, for a slicer's custom bed shape:
+    (polygon [(x, y)] counter-clockwise, names of zones that couldn't be
+    cut, number of separate pieces the zones split the bed into; the
+    largest is used). Slicers only use the outer outline, so only zones reaching the
+    bed edge can be notches; a zone in the middle of the bed would be a
+    hole, and is reported instead. None if nothing of the bed is left."""
+    rects = []
+    for name, lo, hi, _e in boxes:
+        r = (max(lo[0], bed.x0), max(lo[1], bed.y0),
+             min(hi[0], bed.x1), min(hi[1], bed.y1))
+        if r[2] - r[0] > 1e-6 and r[3] - r[1] > 1e-6:
+            rects.append((name, r))
+    xs = sorted({bed.x0, bed.x1} | {v for _n, r in rects for v in (r[0], r[2])})
+    ys = sorted({bed.y0, bed.y1} | {v for _n, r in rects for v in (r[1], r[3])})
+    nx, ny = len(xs) - 1, len(ys) - 1
+
+    def blocked(i, j):
+        cx, cy = (xs[i] + xs[i + 1]) / 2., (ys[j] + ys[j + 1]) / 2.
+        return any(r[0] < cx < r[2] and r[1] < cy < r[3] for _n, r in rects)
+    free = [[not blocked(i, j) for i in range(nx)] for j in range(ny)]
+
+    def is_free(i, j):
+        return 0 <= i < nx and 0 <= j < ny and free[j][i]
+    # boundary edges of the free cells, free side on the left (CCW)
+    nxt = {}
+    for j in range(ny):
+        for i in range(nx):
+            if not free[j][i]:
+                continue
+            if not is_free(i, j - 1):
+                nxt[(i, j)] = (i + 1, j)
+            if not is_free(i + 1, j):
+                nxt[(i + 1, j)] = (i + 1, j + 1)
+            if not is_free(i, j + 1):
+                nxt[(i + 1, j + 1)] = (i, j + 1)
+            if not is_free(i - 1, j):
+                nxt[(i, j + 1)] = (i, j)
+    loops, seen = [], set()
+    for start in list(nxt):
+        if start in seen:
+            continue
+        loop, cur = [], start
+        while cur not in seen and cur in nxt:
+            seen.add(cur)
+            loop.append(cur)
+            cur = nxt[cur]
+        if len(loop) >= 4:
+            loops.append([(xs[i], ys[j]) for i, j in loop])
+
+    def area(pg):
+        return sum(pg[k][0] * pg[k - 1][1] - pg[k - 1][0] * pg[k][1]
+                   for k in range(len(pg))) / -2.
+    outer = [pg for pg in loops if area(pg) > 0]
+    if not outer:
+        return None
+    poly = max(outer, key=area)
+    # drop points in the middle of straight runs
+    clean = []
+    for k, pt in enumerate(poly):
+        a, b = poly[k - 1], poly[(k + 1) % len(poly)]
+        if (b[0] - a[0]) * (pt[1] - a[1]) != (b[1] - a[1]) * (pt[0] - a[0]):
+            clean.append(pt)
+
+    def inside(px, py, pg):
+        c = False
+        for k in range(len(pg)):
+            (x1, y1), (x2, y2) = pg[k - 1], pg[k]
+            if (y1 > py) != (y2 > py) and \
+                    px < x1 + (py - y1) * (x2 - x1) / (y2 - y1):
+                c = not c
+        return c
+    skipped = [n for n, r in rects
+               if inside((r[0] + r[2]) / 2., (r[1] + r[3]) / 2., clean)]
+    return clean, skipped, len(outer)
+
+
+def _ear_clip(poly):
+    """Triangles (index triples) of a simple counter-clockwise polygon."""
+    idx = list(range(len(poly)))
+    tris = []
+
+    def cross(a, b, c):
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    while len(idx) > 3:
+        for k in range(len(idx)):
+            i0, i1, i2 = idx[k - 1], idx[k], idx[(k + 1) % len(idx)]
+            a, b, c = poly[i0], poly[i1], poly[i2]
+            if cross(a, b, c) <= 0:
+                continue
+            if any(cross(a, b, poly[j]) >= 0 and cross(b, c, poly[j]) >= 0
+                   and cross(c, a, poly[j]) >= 0
+                   for j in idx if j not in (i0, i1, i2)
+                   and poly[j] not in (a, b, c)):
+                continue
+            tris.append((i0, i1, i2))
+            idx.pop(k)
+            break
+        else:
+            raise ValueError("bed outline could not be triangulated")
+    tris.append(tuple(idx))
+    return tris
+
+
+def to_bed_shape(poly, thickness=1.0):
+    """Binary STL of the bed outline as a thin plate, in printer
+    coordinates, for a slicer's custom bed shape."""
+    import struct
+    tri = []
+    for a, b, c in _ear_clip(poly):
+        A, B, C = poly[a], poly[b], poly[c]
+        tri.append(((0, 0, 1), A + (thickness,), B + (thickness,),
+                    C + (thickness,)))
+        tri.append(((0, 0, -1), A + (0.,), C + (0.,), B + (0.,)))
+    for k in range(len(poly)):
+        p, q = poly[k], poly[(k + 1) % len(poly)]
+        dx, dy = q[0] - p[0], q[1] - p[1]
+        ln = math.hypot(dx, dy)
+        nrm = (dy / ln, -dx / ln, 0.)
+        tri.append((nrm, p + (0.,), q + (0.,), q + (thickness,)))
+        tri.append((nrm, p + (0.,), q + (thickness,), p + (thickness,)))
+    out = [b"KRAP: slicer custom BED SHAPE (printer coordinates)".ljust(80),
+           struct.pack("<I", len(tri))]
+    for n, a, b, c in tri:
+        out.append(struct.pack("<12fH", *(n + a + b + c + (0,))))
+    return b"".join(out)
 
 
 def to_step(boxes, title="KRAP red zones"):
@@ -2573,28 +2702,56 @@ class KRAP:
         if not folder:
             raise gcmd.error("KRAP: can't find the config folder")
         orca = orca_volumes(boxes, m.z_travel)
-        files = {"krap_zones_orca.txt": (orca + "\n").encode(),
-                 "krap_bed_model.stl": to_bed_model(boxes, m.bed),
-                 "krap_zones.step": to_step(boxes).encode()}
-        stale = os.path.join(folder, "krap_zones.stl")   # older exports
-        if os.path.exists(stale):
-            os.remove(stale)
+        files = {
+            "krap_slicer_orca_volumes.txt": (orca + "\n").encode(),
+            "krap_bed_model.stl": to_bed_model(boxes, m.bed),
+            "krap_cad_keepout.stl": to_stl(
+                boxes, title="KRAP: CAD keep-out reference (printer"
+                             " coordinates)"),
+            "krap_cad_keepout.step": to_step(
+                boxes, title="KRAP: CAD keep-out reference").encode()}
+        outline = bed_outline(boxes, m.bed)
+        skipped, pieces = [], 1
+        if outline is not None:
+            poly, skipped, pieces = outline
+            files["krap_bed_shape.stl"] = to_bed_shape(poly)
+        # earlier exports under other names
+        for old in ("krap_zones.stl", "krap_zones.step", "krap_zones_orca.txt",
+                    "krap_bed_shape.stl"):
+            path = os.path.join(folder, old)
+            if old not in files and os.path.exists(path):
+                os.remove(path)
         for name, data in files.items():
             path = os.path.join(folder, name)
             with open(path + ".tmp", "wb") as f:
                 f.write(data)
             os.replace(path + ".tmp", path)
-        gcmd.respond_info(
-            "KRAP: exported %d zone(s), margin included, open sides cut at the"
-            " travel limits (Z 0-%.0f)\n"
-            "  OrcaSlicer 2.5+: Printer settings > Basic information >"
-            " Printable space > Toolhead collision volumes:\n  %s\n"
-            "  krap_bed_model.stl: Printer settings > Bed shape > Model (bed"
-            " %.0f x %.0f, origin %.0f,%.0f: match the slicer's bed shape)\n"
-            "  krap_zones.step: for CAD, in printer coordinates\n"
-            "  files are in the config folder"
-            % (len(boxes), m.z_travel[1], orca, m.bed.x1 - m.bed.x0,
-               m.bed.y1 - m.bed.y0, 0.0 - m.bed.x0 + 0.0, 0.0 - m.bed.y0 + 0.0))
+        bed = "%.0f x %.0f, origin %.0f,%.0f" % (
+            m.bed.x1 - m.bed.x0, m.bed.y1 - m.bed.y0,
+            0.0 - m.bed.x0 + 0.0, 0.0 - m.bed.y0 + 0.0)
+        lines = [
+            "KRAP: exported %d zone(s), margin included, to the config folder"
+            % len(boxes),
+            "  OrcaSlicer 2.5+ collision volumes (Printer settings > Basic"
+            " information > Printable space > Toolhead collision volumes):",
+            "    " + orca,
+            "  krap_slicer_orca_volumes.txt: the same text",
+            "  krap_bed_shape.stl: slicer custom bed SHAPE (Bed shape >"
+            " Custom): the slicer won't place or print in the zones"
+            if outline is not None else
+            "  no bed shape: the zones cover the whole bed",
+            "  krap_bed_model.stl: slicer custom bed MODEL (Bed shape >"
+            " Model): shows the zones, visual only",
+            "  krap_cad_keepout.stl / .step: CAD keep-out reference, printer"
+            " coordinates, Z 0-%.0f" % m.z_travel[1],
+            "  set the slicer's bed to %s for these to line up" % bed]
+        if pieces > 1:
+            lines.append("  the zones split the bed into %d pieces: the bed"
+                         " shape is the largest one" % pieces)
+        if skipped:
+            lines.append("  not in the bed shape (they don't reach the bed"
+                         " edge, so they'd be holes): %s" % ", ".join(skipped))
+        gcmd.respond_info("\n".join(lines))
 
     cmd_KRAP_QGL_LOG_help = ("Show recent QGL runs logged by KRAP (needs"
                              " qgl_log: True) and check each Z motor for"

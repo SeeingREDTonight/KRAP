@@ -131,16 +131,18 @@ button.primary{background:var(--brand);border-color:var(--violet);color:var(--gh
     <section class="card">
       <h2>Slicer export</h2>
       <div class="muted" style="margin-bottom:8px">Red zones as slicer keep-out volumes, margin included. In OrcaSlicer 2.5+, paste into Printer settings &rsaquo; Basic information &rsaquo; Printable space &rsaquo; <b>Toolhead collision volumes</b>: travel moves are routed around them and models can't be placed in them.
-        For other slicers, <b>krap_bed_model.stl</b> goes in Printer settings &rsaquo; Bed shape &rsaquo; Model: it lines up with the bed by itself and shows the zones (visual only).</div>
+        Any slicer: <b>krap_bed_shape.stl</b> as the custom bed <b>shape</b> keeps models and printing out of the zones; <b>krap_bed_model.stl</b> as the bed <b>model</b> shows them.</div>
       <div class="snip"><pre id="snipOrca" style="white-space:pre-wrap;word-break:break-all;padding-right:64px"></pre><button data-copy="snipOrca">Copy</button></div>
       <div class="row" style="margin-top:10px">
-        <button class="primary" id="exportBtn">Export bed model + STEP</button>
+        <button class="primary" id="exportBtn">Export files</button>
         <span class="muted" id="exportNote"></span>
       </div>
-      <div class="row" id="exportLinks" style="margin-top:8px;display:none">
-        <a href="/server/files/config/krap_bed_model.stl" download>krap_bed_model.stl</a>
-        <a href="/server/files/config/krap_zones.step" download>krap_zones.step</a>
-        <a href="/server/files/config/krap_zones_orca.txt" download>krap_zones_orca.txt</a>
+      <div class="row" id="exportLinks" style="margin-top:8px;display:none;gap:4px 14px">
+        <a href="/server/files/config/krap_bed_shape.stl" download title="Slicer: Bed shape > Custom">krap_bed_shape.stl</a>
+        <a href="/server/files/config/krap_bed_model.stl" download title="Slicer: Bed shape > Model">krap_bed_model.stl</a>
+        <a href="/server/files/config/krap_cad_keepout.stl" download title="CAD keep-out reference">krap_cad_keepout.stl</a>
+        <a href="/server/files/config/krap_cad_keepout.step" download title="CAD keep-out reference">krap_cad_keepout.step</a>
+        <a href="/server/files/config/krap_slicer_orca_volumes.txt" download title="OrcaSlicer collision volumes">krap_slicer_orca_volumes.txt</a>
       </div>
     </section>
   </div>
