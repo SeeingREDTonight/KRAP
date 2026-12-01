@@ -204,6 +204,36 @@ def refuse_text(template, axis, pos, zone):
                        AXES[axis])
 
 
+def g28_axes(gcmd):
+    """The axes a G28 homes, as a subset of "xyz": each one whose parameter
+    is present, with or without a value (G28 Y0 homes Y, as in Klipper),
+    or all three when none is."""
+    axes = "".join(a for a in AXES if gcmd.get(a.upper(), None) is not None)
+    return axes or AXES
+
+
+def g28_plan(axes, homed, home_y_first):
+    """[(A, B, kind)] for the X/Y axes a G28 of `axes` homes, in homing
+    order: X then Y, or Y then X with [safe_z_home] home_y_before_x. B is
+    the other of X/Y, and kind says what is known of it at A's home:
+    "earlier" (B homes before A in this G28), "known" (B was homed before
+    the G28 and doesn't home before A) or "unknown"."""
+    plan, done = [], ""
+    for a in ((1, 0) if home_y_first else (0, 1)):
+        if AXES[a] not in axes:
+            continue
+        b = 1 - a
+        if AXES[b] in done:
+            kind = "earlier"
+        elif AXES[b] in homed:
+            kind = "known"
+        else:
+            kind = "unknown"
+        plan.append((a, b, kind))
+        done += AXES[a]
+    return plan
+
+
 # ---- planner geometry ----------------------------------------------------
 # what a mesh scan prints as it goes (Beacon, bed_mesh, rapid scans): the
 # scan tests keep these out of the console
@@ -1521,6 +1551,9 @@ class KRAP:
         self._exempt_depth = 0
         self._homing_supported = False
         self._xy_rails = ()
+        # the check at G28: the command wrapped and its original handler
+        self._g28_name = None
+        self._g28_orig = None
         self.plan = {}
         # the same plan unrounded, for KRAP_CALC's printout
         self._plan_parts = None
@@ -1709,6 +1742,8 @@ class KRAP:
             self._wrap_qgl()
         if any(z.probing == "allow" for z in self.zones.values()):
             self._wrap_probing("QUAD_GANTRY_LEVEL")
+        if self.zones:
+            self._wrap_g28()
         self.print_stats = self.printer.lookup_object("print_stats", None)
         if self.print_stats is None and any(
                 z.enforce == "printing" for z in self.zones.values()):
@@ -2299,6 +2334,83 @@ class KRAP:
         # any arguments: some forks send print_time, mainline and Kalico none
         self._xy_home_axis = None
 
+    # ---- homing: the check at G28, before anything moves -----------------
+    def _wrap_g28(self):
+        """Wrap the command whose every call reaches the homing code, so a
+        home is judged with the positions it starts from: G28 itself, or
+        the command a [gcode_macro G28] renamed with rename_existing (the
+        macro calls it). Under [homing_override] that is G28 too: the
+        override's script sends its G28s back through it (_g28_check).
+        Done at klippy:ready, after rename macros (klippy:connect) and
+        safe_z_home and homing_override (config load) have taken G28."""
+        if self._g28_name is not None:
+            return
+        name = "G28"
+        for _n, obj in self.printer.lookup_objects("gcode_macro"):
+            renamed = getattr(obj, "rename_existing", None)
+            if getattr(obj, "alias", None) == "G28" and renamed is not None:
+                name = renamed.upper()
+        desc = getattr(self.gcode, "gcode_help", {}).get(name)
+        orig = self.gcode.register_command(name, None)
+        if orig is None:
+            logging.info("KRAP: no %s to wrap; homes are checked inside the"
+                         " home only", name)
+            return
+        self._g28_orig, self._g28_name = orig, name
+        self.gcode.register_command(name, self._krap_g28, desc=desc)
+        logging.info("KRAP: %s checks homes against the red zones", name)
+
+    def _krap_g28(self, gcmd):
+        # KRAP's handler for G28 (or the command a G28 macro renamed). A
+        # comment, not a docstring: Kalico would take a docstring as the
+        # command's help text.
+        try:
+            self._g28_check(gcmd)
+            self._g28_orig(gcmd)
+        finally:
+            # no X/Y home outlives its G28, failed or not
+            self._xy_home_axis = None
+
+    def _g28_check(self, gcmd):
+        """Refuse a G28 before anything moves when an axis it homes would
+        sweep through a red zone at the other axis's known position. An
+        axis whose cross axis homes earlier in this G28, or isn't homed, is
+        left to the backstop inside the home (_on_home_rails_begin)."""
+        if not self.enabled or not self._homing_supported:
+            return
+        try:
+            override = self.printer.lookup_object("homing_override", None)
+            # an outer G28 that [homing_override] runs its script for (no
+            # axis named, or one of its axes): not judged here; the G28s
+            # its script sends come back through here with in_script set.
+            # Without in_script, every G28 is judged.
+            if override is not None and not getattr(override, "in_script",
+                                                    True):
+                named = [a for a in "XYZ" if gcmd.get(a, None) is not None]
+                ov_axes = str(getattr(override, "axes", "XYZ")).upper()
+                if not named or any(a in ov_axes for a in named):
+                    return
+            pos = self.toolhead.get_position()
+            homed = self.kin.get_status(self.reactor.monotonic())["homed_axes"]
+            for a, _b, kind in g28_plan(g28_axes(gcmd), homed,
+                                        self.home_y_first):
+                if kind != "known":
+                    # B homes earlier in this G28, or is unknown: the
+                    # backstop judges A at B's real position
+                    continue
+                zone, _start, _end = self._home_sweep(a, self._xy_rails[a],
+                                                      pos, homed)
+                if zone is not None:
+                    raise self.printer.command_error(
+                        refuse_text(REFUSE_G28, a, pos, zone))
+        except self.printer.command_error:
+            raise
+        except Exception as e:
+            # only a command_error may leave here (fail closed)
+            logging.exception("KRAP: the homing check failed")
+            raise self.printer.command_error(
+                FAULT % (str(e) or type(e).__name__,))
+
     # ---- cached plan for get_status (read by the KRAP page) --------------
     def _refresh_plan(self):
         self._plan_parts = None
@@ -2439,8 +2551,8 @@ class KRAP:
 
         gcmd.respond_info("\n".join(lines))
 
-    cmd_KRAP_SET_help = ("Enable/disable KRAP globally or one zone:"
-                         " KRAP_SET ENABLE=0|1 [ZONE=name]")
+    cmd_KRAP_SET_help = ("Enable/disable KRAP globally or one zone (move and"
+                         " homing checks): KRAP_SET ENABLE=0|1 [ZONE=name]")
 
     def cmd_KRAP_SET(self, gcmd):
         enable = bool(gcmd.get_int("ENABLE", minval=0, maxval=1))
