@@ -46,6 +46,32 @@ CASES = [
     ("smoke", "cases/smoke.cfg",
      ["G28", "G1 X30 Y100 F6000", "KRAP_TEST_ASSERT_POS X=30 Y=100"],
      "pass"),
+    # The backstop inside the home, the homing-pass exemption, faults. With
+    # base_corexy.cfg X ends its home at 0 on every tree.
+    ("mirror_backstop", "cases/post_column.cfg", ["G28"],
+     ("fail", "(the home was stopped, so the motors are off; home again)")),
+    # F1's mirror on a homed printer: X's home is clear, then Y's home at
+    # X's post-home column is refused inside the home
+    ("mirror_rehome", "cases/post_column.cfg",
+     ["KRAP_SET ENABLE=0 ZONE=post", "G28", "G1 X100 Y100 F6000",
+      "KRAP_SET ENABLE=1 ZONE=post", "G28"],
+     ("fail", "(the home was stopped, so the motors are off; home again)")),
+    # the second pass starts at X120 (forced) and is exempt; judged from
+    # there without the exemption it would be refused
+    ("second_pass", "cases/second_pass.cfg",
+     ["G28", "G1 X30 Y100 F6000", "G1 Y230 F6000", "G28 X"], "pass"),
+    # Kalico's min_home_dist re-home isn't reached here: mainline rejects
+    # the option, and in batch mode every homing move runs its full length
+    ("far_bound", "cases/far_bound.cfg", ["G28"], "pass"),
+    # the Z home's own drip move is refused, not a setup move
+    ("z_low_zone", "cases/z_low_zone.cfg",
+     ["G28", "G1 Z20 F600", "G1 X120 Y120 F6000", "G28 Z"],
+     ("fail", "move enters red zone 'clip'")),
+    ("foreign_sender", "cases/post.cfg", ["G28", "KRAP_TEST_FOREIGN_HOME"],
+     "pass"),
+    ("fault", "cases/post.cfg",
+     ["G28", "G1 X30 Y100 F6000", "KRAP_TEST_BREAK", "G28 Y"],
+     ("fail", "the homing check failed (test fault)")),
 ]
 
 

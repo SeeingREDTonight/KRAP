@@ -8,7 +8,8 @@
 #                                         homing:home_rails_end for a rail
 #                                         that isn't one of the kinematics'
 #   KRAP_TEST_BREAK                      make KRAP's _home_sweep raise
-#                                         ValueError("test fault")
+#                                         ValueError("test fault"); an error
+#                                         if KRAP has no _home_sweep
 #
 # It also logs every G-code error (a "!! ..." response) as one line,
 # "KRAP_TEST_GCODE_ERROR: <message>", so test_batch.py can find the first
@@ -102,6 +103,10 @@ class KrapTestSender:
 
     def cmd_KRAP_TEST_BREAK(self, gcmd):
         krap = self.printer.lookup_object("krap")
+        # a renamed _home_sweep must not let the fault case pass unbroken
+        if not callable(getattr(krap, "_home_sweep", None)):
+            raise gcmd.error("KRAP_TEST_BREAK: KRAP has no _home_sweep to"
+                             " break")
 
         def broken(*args, **kwargs):
             raise ValueError("test fault")

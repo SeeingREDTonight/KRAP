@@ -86,4 +86,5 @@ response) as `KRAP_TEST_GCODE_ERROR: <message>`. Its commands:
   coordinate, within 0.01 mm;
 - `KRAP_TEST_FOREIGN_HOME`: sends `homing:home_rails_begin` and `homing:home_rails_end` for a
   rail that isn't one of the kinematics' rails, as another module's homing would;
-- `KRAP_TEST_BREAK`: makes KRAP's `_home_sweep` raise `ValueError("test fault")`.
+- `KRAP_TEST_BREAK`: makes KRAP's `_home_sweep` raise `ValueError("test fault")`; a G-code
+  error if KRAP has no `_home_sweep`, so a renamed method can't let the fault case pass.

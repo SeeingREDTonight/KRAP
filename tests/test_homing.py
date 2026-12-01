@@ -66,3 +66,80 @@ def test_homing_zones_now():
     assert [z.name for z in k._homing_zones()] == ["post"]
     k, _ = fakes.make_krap(fakes.BASE_INI, zones=[POST, wiper, off], print_state="printing")
     assert sorted(z.name for z in k._homing_zones()) == ["post", "wiper"]
+
+def homed_krap(zones, pos, homed="xyz", ini=fakes.BASE_INI, **kw):
+    k, p = fakes.make_krap(ini, zones=zones, **kw)
+    th = p.lookup_object("toolhead"); th.position[:3] = list(pos); th.get_kinematics().homed = set(homed)
+    return k, p, th
+
+def test_backstop_refuses_y_home_through_zone():
+    k, p, th = homed_krap([POST], (100, 100, 5))
+    with pytest.raises(p.command_error) as e:
+        p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[1]])
+    msg = str(e.value)
+    assert msg.startswith("KRAP: homing Y at X100.00 would cross red zone 'post' (X60.00..150.00)")
+    assert msg.endswith("(the home was stopped, so the motors are off; home again)")
+
+def test_backstop_ignores_foreign_and_z_rails():
+    k, p, th = homed_krap([POST], (100, 100, 5))
+    p.send_event("homing:home_rails_begin", None, [object()])
+    p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[2]])
+
+def test_backstop_skips_when_cross_axis_unknown():
+    k, p, th = homed_krap([POST], (100, 100, 5), homed="")
+    p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[1]])
+
+def test_backstop_off_when_disabled():                    # Review Focus 2
+    k, p, th = homed_krap([POST], (100, 100, 5)); k.enabled = False
+    p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[1]])
+
+def test_backstop_fault_fails_closed(monkeypatch):
+    k, p, th = homed_krap([POST], (40, 100, 5))
+    monkeypatch.setattr(k, "_home_sweep", lambda *a: (_ for _ in ()).throw(ValueError("boom")))
+    with pytest.raises(p.command_error) as e:
+        p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[1]])
+    assert "the homing check failed (boom)" in str(e.value) and "KRAP_SET ENABLE=0" in str(e.value)
+
+def test_second_pass_is_exempt_but_retract_is_checked():
+    k, p, th = homed_krap([box("mid", x=(70, 110), y=(200, None))], (30, 230, 5))
+    fakes.simulate_home(p, th.get_kinematics().rails[0])          # 2nd pass judged from X120: exempt
+    assert th.position[0] == 0.0
+    k, p, th = homed_krap([box("near", x=(20, 50), y=(200, None))], (10, 230, 5))
+    with pytest.raises(p.command_error, match="move enters red zone 'near'"):
+        fakes.simulate_home(p, th.get_kinematics().rails[0])      # real retract 0->60 crosses it
+
+def test_z_home_and_probe_moves_keep_the_check():
+    clip = box("clip", x=(100, 140), y=(100, 140), z=(None, 5))
+    k, p, th = homed_krap([clip], (120, 120, 20))
+    with pytest.raises(p.command_error, match="move enters red zone 'clip'"):
+        fakes.simulate_home(p, th.get_kinematics().rails[2])
+    with pytest.raises(p.command_error, match="move enters red zone 'clip'"):
+        th.drip_move([120, 120, 0, 0], 5, None)                    # a probing move: no home_rails
+
+def test_exemption_does_not_outlive_a_failed_home():
+    k, p, th = homed_krap([box("near", x=(20, 50), y=(200, 240))], (60, 245, 5))
+    p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[0]])  # sweep at Y245 clear
+    assert k._xy_home_axis == 0
+    p.send_event("stepper_enable:motor_off", 0.0)                  # cmd_G28's failure path (our fork)
+    assert k._xy_home_axis is None
+    th.get_kinematics().homed = set("xyz")
+    with pytest.raises(p.command_error, match="move enters red zone 'near'"):
+        th.drip_move([0, 230, 5, 0], 50, None)                     # (60,245)->(0,230) enters 'near'
+
+def test_motor_off_handler_takes_both_signatures():                # chat P1
+    k, p, th = homed_krap([POST], (40, 100, 5))
+    p.send_event("stepper_enable:motor_off")                       # mainline, Kalico
+    p.send_event("stepper_enable:motor_off", 12.5)                 # our fork
+
+def test_stale_axis_never_exempts_a_z_move():                      # chat P2
+    clip = box("clip", x=(100, 140), y=(100, 140), z=(None, 5))
+    k, p, th = homed_krap([clip], (120, 120, 20))
+    k._xy_home_axis = 0                                            # as if a home failed unseen
+    with pytest.raises(p.command_error, match="move enters red zone 'clip'"):
+        th.drip_move([120, 120, 0, 0], 5, None)                    # a probe: moves Z
+
+def test_home_rails_begin_clears_a_stale_axis():                   # chat P2
+    k, p, th = homed_krap([POST], (40, 100, 5))
+    k._xy_home_axis = 0
+    p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[2]])  # a Z home
+    assert k._xy_home_axis is None
