@@ -291,6 +291,50 @@ class Planner:
                     min(m.bed.x1 - i, m.travel.x1 + xo),
                     min(m.bed.y1 - i, m.travel.y1 + yo))
 
+    def safe_point(self, zones, target, probe_on_bed=True):
+        """target (nozzle X, Y) if it's safe, else the nearest safe point:
+        nozzle inside travel and outside every zone, and (probe_on_bed) the
+        probe over the bed so it can home there. None if nowhere fits."""
+        reach = self.probe_reach()
+        xo, yo = self.m.offset
+
+        def ok(x, y):
+            if not self.nozzle_ok(zones, (x, y)):
+                return False
+            if probe_on_bed:
+                px, py = x + xo, y + yo
+                return reach.x0 <= px <= reach.x1 and reach.y0 <= py <= reach.y1
+            return True
+        if ok(*target):
+            return target
+        # nearest safe point; among equally near ones, the one closest to
+        # the middle of travel (so it doesn't drift sideways)
+        t = self.m.travel
+        mid = ((t.x0 + t.x1) / 2., (t.y0 + t.y1) / 2.)
+        for k in range(1, 800):
+            r = 0.5 * k
+            found = []
+            for j in range(180):
+                a = math.radians(2 * j)
+                x, y = target[0] + r * math.cos(a), target[1] + r * math.sin(a)
+                if ok(x, y):
+                    found.append((math.hypot(x - mid[0], y - mid[1]), x, y))
+            if found:
+                _d, x, y = min(found)
+                return (round(x, 2), round(y, 2))
+        return None
+
+    def centres(self, zones):
+        """(home point, resonance point): the bed centre for Z homing (the
+        probe homes there) and the travel centre for resonance testing,
+        each moved to the nearest safe spot if needed."""
+        m = self.m
+        bed_c = ((m.bed.x0 + m.bed.x1) / 2., (m.bed.y0 + m.bed.y1) / 2.)
+        trav_c = ((m.travel.x0 + m.travel.x1) / 2.,
+                  (m.travel.y0 + m.travel.y1) / 2.)
+        return (self.safe_point(zones, bed_c, True),
+                self.safe_point(zones, trav_c, False))
+
     def mesh_obstacles(self, zones):
         """Red zones moved into probe coordinates and grown by overscan.
 
@@ -1046,6 +1090,7 @@ class KRAP:
         self.max_scans = config.getint("max_scans", 4, minval=1, maxval=8)
         # off by default: nothing is recorded unless the owner opts in
         self.qgl_log = config.getboolean("qgl_log", False)
+        self.resonance_z = config.getfloat("resonance_z", 20., minval=0.)
         self.print_stats = None
         self._probing = 0               # >0 while KRAP runs a mesh or QGL
         self._probing_wrapped = set()
@@ -1090,7 +1135,7 @@ class KRAP:
         self.gcode = self.printer.lookup_object("gcode")
         for name in ("KRAP_ZONES", "KRAP_SET", "KRAP_TEST", "KRAP_MESH",
                      "KRAP_CALC", "KRAP_QGL_CORNERS",
-                     "KRAP_QGL_LOG", "KRAP_EXPORT"):
+                     "KRAP_QGL_LOG", "KRAP_EXPORT", "KRAP_CENTER"):
             self.gcode.register_command(
                 name, getattr(self, "cmd_" + name),
                 desc=getattr(self, "cmd_" + name + "_help"))
@@ -1130,7 +1175,15 @@ class KRAP:
                 if res is not None:
                     learned = [round(v, 2) for v in res[0]]
                     self.qgl_source = "fitted at startup"
+        home, res = self.planner.centres(zones)
+        home_s = fmt_xy(*home) if home else None
         values = {
+            ("safe_z_home", "home_xy_position"): home_s,
+            ("beacon", "home_xy_position"): home_s,
+            ("bed_mesh", "zero_reference_position"): home_s,
+            ("resonance_tester", "probe_points"):
+                ("%s, %s" % (fmt_xy(*res), _r(self.resonance_z))
+                 if res else None),
             ("quad_gantry_level", "gantry_corners"):
                 ("\n%.2f, %.2f\n%.2f, %.2f" % (learned[0], learned[2],
                                                  learned[1], learned[3])
@@ -1166,6 +1219,11 @@ class KRAP:
                      "mesh_max": values[("bed_mesh", "mesh_max")]}
         if qgl:
             published["qgl_points"] = values[("quad_gantry_level", "points")]
+        if home_s:
+            published["home_xy"] = home_s
+        if res:
+            published["resonance_point"] = values[("resonance_tester",
+                                                   "probe_points")]
         if not fc.has_section(me):
             fc.add_section(me)
         for opt, val in published.items():
@@ -1453,6 +1511,9 @@ class KRAP:
         already running."""
         return [z for z in self.zones.values() if z.probing == "avoid"]
 
+    def _all_zones(self):
+        return list(self.zones.values())
+
     def _printing_guard(self):
         """True when "enforce: printing" zones apply right now: only while
         a print is actively running (not standby, paused or finished)."""
@@ -1539,6 +1600,13 @@ class KRAP:
             self.plan = {
                 "error": None,
                 "travel": m.travel.as_list(),
+                "home_xy": (lambda c: [round(c[0][0], 2), round(c[0][1], 2)]
+                            if c[0] else None)(self.planner.centres(
+                                self._all_zones())),
+                "resonance_xy": (lambda c: [round(c[1][0], 2),
+                                            round(c[1][1], 2)]
+                                 if c[1] else None)(self.planner.centres(
+                                     self._all_zones())),
                 "orca_volumes": orca_volumes(
                     export_boxes([z for z in zones if z.enabled], m.travel,
                                  m.z_travel), m.z_travel),
@@ -2688,6 +2756,43 @@ class KRAP:
             cmd += " " + " ".join(extra)
         self.gcode.run_script_from_command(cmd)
 
+    cmd_KRAP_CENTER_help = ("Move the toolhead to the Z homing spot (bed"
+                            " centre) or the centre of travel, around the red"
+                            " zones. TARGET=bed|travel")
+
+    def cmd_KRAP_CENTER(self, gcmd):
+        target = gcmd.get("TARGET", "bed").lower()
+        if target not in ("bed", "travel"):
+            raise gcmd.error("KRAP: TARGET must be bed or travel")
+        th = self.printer.lookup_object("toolhead")
+        st = th.get_status(self.reactor.monotonic())
+        if "x" not in st["homed_axes"] or "y" not in st["homed_axes"]:
+            raise gcmd.error("KRAP: home X and Y first")
+        home, res = self.planner.centres(self._all_zones())
+        pt = home if target == "bed" else res
+        if pt is None:
+            raise gcmd.error("KRAP: no safe spot for the %s centre" % target)
+        speed = gcmd.get_float("SPEED", st["max_velocity"], above=0.)
+        zones = [z for z in self.zones.values() if z.enabled]
+        cur = th.get_position()
+        start = (cur[0], cur[1])
+        mid = ((self.machine.travel.x0 + self.machine.travel.x1) / 2.,
+               (self.machine.travel.y0 + self.machine.travel.y1) / 2.)
+        for route in ([pt], [(start[0], pt[1]), pt], [(pt[0], start[1]), pt],
+                      [mid, pt]):
+            pts = [start] + route
+            if not all(self.planner.nozzle_ok(zones, q) for q in route):
+                continue
+            if any(find_hit(zones, pts[k], pts[k + 1], 2)
+                   for k in range(len(pts) - 1)):
+                continue
+            for q in route:
+                th.manual_move([q[0], q[1], None], speed)
+            gcmd.respond_info("KRAP: at the %s centre, X%.2f Y%.2f"
+                              % (target, pt[0], pt[1]))
+            return
+        raise gcmd.error("KRAP: no clear route to the %s centre" % target)
+
     cmd_KRAP_EXPORT_help = ("Write the red zones as slicer collision volumes"
                             " (OrcaSlicer text), STL and STEP files into the"
                             " config folder")
@@ -2940,7 +3045,7 @@ class KRAP:
                        " (%s points wide), %d of %d points measured, %d filled"
                        " by slope (Beacon scan or METHOD=rapid_scan;"
                        " otherwise stitched scans)"
-                       % (len(rows), "/".join(str(w) for w in sorted(
+                       % (len({r[0] for r in rows}), "/".join(str(w) for w in sorted(
                            {i1 - i0 + 1 for _j, i0, i1 in rows})), n,
                           grid.nx * grid.ny, grid.nx * grid.ny - n))
         elif self.full_mesh in ("continuous", "multi"):
@@ -2954,6 +3059,19 @@ class KRAP:
                               grid.nx * grid.ny - n))
                 for ix in scans:
                     out.append("    scan %s" % grid.rect_of(ix).fmt())
+        home, res = self.planner.centres(self._all_zones())
+        bed_c = ((m.bed.x0 + m.bed.x1) / 2., (m.bed.y0 + m.bed.y1) / 2.)
+        if home:
+            out.append("  Z home (home_xy_position, zero_reference_position):"
+                       " %.2f, %.2f%s" % (home[0], home[1], "" if home ==
+                                          bed_c else " (moved off the bed"
+                                          " centre to a safe spot)"))
+        else:
+            out.append("  Z home: NO safe spot with the probe on the bed")
+        if res:
+            out.append("  resonance tester (probe_points): %.2f, %.2f, %s"
+                       " (centre of travel)" % (res[0], res[1],
+                                                _r(self.resonance_z)))
         if qgl:
             out.append("  QGL points (nozzle):")
             for (x, y), c in zip(qgl, QGL_NAMES):

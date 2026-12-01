@@ -405,7 +405,9 @@ function renderSide() {
     <dt>Probe offset <span class="src">${esc(S.probe_offset_source || "")}</span></dt><dd>X ${f(off[0])} · Y ${f(off[1])}</dd>
     <dt>Probe inset</dt><dd>${f(S.probe_inset, 1)} mm</dd>
     <dt>Scan <span class="src">${esc(S.scan_source || "")}</span></dt><dd>along ${(S.scan_direction || "?").toUpperCase()} · overscan ${f(S.scan_overscan, 1)}</dd>
-    <dt>Probe reach</dt><dd>${rectTxt(S.probe_reach)}</dd>`;
+    <dt>Probe reach</dt><dd>${rectTxt(S.probe_reach)}</dd>
+    <dt>Z home <span class="src">home_xy_position · zero_reference_position</span></dt><dd>${S.home_xy ? `X ${f(S.home_xy[0])} · Y ${f(S.home_xy[1])}` : "no safe spot"}</dd>
+    <dt>Resonance <span class="src">probe_points</span></dt><dd>${S.resonance_xy ? `X ${f(S.resonance_xy[0])} · Y ${f(S.resonance_xy[1])}` : "no safe spot"}</dd>`;
 
   const lm = S.last_mesh;
   $("meshInfo").innerHTML = `

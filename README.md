@@ -9,7 +9,7 @@ You describe each obstacle (a motor mount, a bed clip, a doorframe-sized nozzle 
 - **Blocks any move into a red zone**, from any source (macros, the console, the slicer), the same way Klipper blocks moves past the axis limits.
 - **Plans the bed mesh around the zones.** It works out the biggest area the probe can reach without the toolhead entering a zone. With a Beacon (or another scanning probe), it can scan the whole bed in one pass that narrows to squeeze between obstacles, then fills the few unreachable points from the slope of their neighbours.
 - **Plans the QGL probe points** so the gantry levels as wide as it safely can.
-- **Fills in your config for you.** Write `krap` instead of numbers in `[bed_mesh]` and `[quad_gantry_level]`, and KRAP puts its planned values there at startup.
+- **Fills in your config for you.** Write `krap` instead of numbers in `[bed_mesh]`, `[quad_gantry_level]`, your Z homing position and `[resonance_tester]`, and KRAP puts its planned values there at startup.
 - **Learns your gantry pivot points** from your own QGL runs, so QGL needs fewer passes (optional).
 - **Exports your zones for the slicer and CAD**: OrcaSlicer collision volumes (travel is routed around them), a custom bed shape that keeps any slicer from printing in them, a bed model that shows them, and keep-out solids for CAD.
 - **Parks and purges next to the print**, out of the red zones, as a drop-in replacement for KAMP's `SMART_PARK` and `LINE_PURGE`. The purge can be a line, a squiggle, a dick, a pile of krap (flat or 3D) or your own SVG, optionally scaled to the print's size and time.
@@ -315,6 +315,7 @@ Everything lives in `krap.cfg`. Every `[krap]` option is optional.
 #full_mesh: continuous    # continuous | multi | single (see Bed mesh)
 #max_scans: 4             # most scans a multi mesh may use
 #qgl_log: False           # log QGL runs (needed to learn the gantry corners)
+#resonance_z: 20          # Z for [resonance_tester] probe_points: krap
 
 # Planner
 #bed_min: 0,0             # bed corners in machine coordinates
@@ -341,21 +342,30 @@ If your nozzle can travel past the edge of the bed, set `bed_min` and `bed_max` 
 
 ### Placeholders: let KRAP fill in your config
 
-Instead of working out mesh limits and QGL points yourself, write `krap`:
+Instead of working out mesh limits, QGL points and homing positions yourself, write `krap`:
 
 ```ini
 [bed_mesh]
 mesh_min: krap
 mesh_max: krap
+zero_reference_position: krap   # the Z homing spot
 
 [quad_gantry_level]
 points: krap
 gantry_corners: krap    # only after learning them, see QGL
+
+[beacon]                # or [safe_z_home]
+home_xy_position: krap  # the centre of the bed
+
+[resonance_tester]
+probe_points: krap      # the centre of travel, at Z resonance_z (20)
 ```
 
-At startup KRAP replaces each `krap` with values planned from your zones, bed limits and probe offset, before Klipper reads those sections. Change a zone, restart, and the mesh and QGL follow. This only works if `[include krap.cfg]` comes **before** those sections, so make it the first line of `printer.cfg`.
+At startup KRAP replaces each `krap` with values planned from your zones, bed limits and probe offset, before Klipper reads those sections. Change a zone, restart, and everything follows. This only works if `[include krap.cfg]` comes **before** those sections, so make it the first line of `printer.cfg`.
 
-On Kalico you can also use `${krap.mesh_min}`, `${krap.mesh_max}` and `${krap.qgl_points}` anywhere Kalico allows `${section.option}`.
+The **Z homing spot** is the centre of the bed. If that would put the nozzle in a red zone, or the probe off the bed, KRAP uses the nearest spot where both are fine. `zero_reference_position: krap` gets the same point, so the mesh's zero stays where Z was homed. The **resonance point** is the centre of travel, moved the same way if it's in a zone. `KRAP_CALC` prints both, and `KRAP_CENTER` drives the toolhead to either one.
+
+On Kalico you can also use `${krap.mesh_min}`, `${krap.mesh_max}`, `${krap.qgl_points}`, `${krap.home_xy}` and `${krap.resonance_point}` anywhere Kalico allows `${section.option}`.
 
 ---
 
@@ -513,7 +523,7 @@ Open **KRAP** in Mainsail's sidebar, or go to `http://<printer>/server/krap`.
 
 - **Map:** travel, bed, probe reach, red zones (printing-only ones in amber: hatched while enforced, dashed while not), the last planned purge, the planned mesh (scan path or scan rectangles, with filled-in points marked), the last mesh, QGL points (nozzle and probe), print objects and the toolhead, live. Hover for coordinates and whether that spot is blocked.
 - **Red zones:** turn zones on and off without a restart. Turning one off asks for confirmation. Printing-only zones are tagged "while printing" and say whether they're enforced right now; zones with `probing: allow` are tagged "probing passes over".
-- **Machine / Mesh plan / QGL points:** what KRAP planned and where each value came from, with ready-to-paste config.
+- **Machine / Mesh plan / QGL points:** what KRAP planned and where each value came from (including the Z homing spot and the resonance point), with ready-to-paste config.
 - **Slicer export:** the zones as OrcaSlicer collision volumes, ready to copy, and a button that writes the bed shape, bed model and CAD files.
 - **Heightmap:** the loaded mesh profile, top-down, with the slope-filled points left out. The colour scale and the range only use measured points. Hover for values; tick the box to show the filled points hatched.
 
@@ -536,6 +546,7 @@ The page only uses Moonraker's normal printer API. If it says Moonraker refused 
 | `KRAP_QGL_LOG [COUNT=n]` | recent QGL runs and the Z motor slack check |
 | `KRAP_PARKING` | park at the start of the planned purge (KAMP: `SMART_PARK`) |
 | `PURGE_KRAP [SHAPE=] [SIDE=] [DIRECTION=] [LOCATION=x,y] [PRINT_TIME=] [PREVIEW=1]` | adaptive purge next to the print (KAMP: `LINE_PURGE`) |
+| `KRAP_CENTER [TARGET=bed\|travel]` | move the toolhead to the Z homing spot (bed centre) or the centre of travel, around the zones |
 | `KRAP_EXPORT` | write the zones as OrcaSlicer collision volumes, a slicer bed shape and bed model, and CAD keep-out files into the config folder |
 
 ---
