@@ -73,6 +73,13 @@ button.primary{background:var(--brand);border-color:var(--violet);color:var(--gh
 #spLegend{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:8px;font-size:12px;color:var(--mist)}
 #spLegend i{display:inline-block;width:14px;height:3px;border-radius:2px;vertical-align:middle;margin-right:5px}
 #spReadout{font-family:var(--mono);font-size:12px;color:var(--mist);min-height:18px;margin-top:6px}
+.ttab{width:100%;border-collapse:collapse;font-size:12px;margin:4px 0 10px}
+.ttab th{color:var(--ash);font-weight:500;text-align:right;padding:3px 6px;border-bottom:1px solid var(--shadow)}
+.ttab th:first-child,.ttab td:first-child{text-align:left}
+.ttab td{font-family:var(--mono);text-align:right;padding:3px 6px;border-bottom:1px solid rgba(42,29,66,.5)}
+.ttab tr.best td{color:var(--green)} .ttab tr.over td{color:var(--ash)}
+.tnotes{margin:0 0 12px;padding-left:18px;color:var(--ash);font-size:12px}
+.tsub{font-family:var(--head);letter-spacing:.04em;color:var(--mist);font-size:14px;margin:10px 0 2px;text-transform:uppercase}
 .legend .bar{flex:1;height:8px;border-radius:4px;background:linear-gradient(90deg,#4dd4ff,#7b52c1,#e5374f)}
 </style>
 </head>
@@ -116,6 +123,10 @@ button.primary{background:var(--brand);border-color:var(--violet);color:var(--gh
     <svg id="spChart" xmlns="http://www.w3.org/2000/svg"></svg>
     <div id="spLegend"></div>
     <div id="spReadout">Hover a speed for its numbers · click it to compare its heightmap with the slow scan.</div>
+  </section>
+  <section class="card" id="stCard" style="display:none">
+    <h2>Mesh experiments <span class="muted" style="text-transform:none;letter-spacing:0">(since the last restart · drift removed · 1 µm = 0.001 mm)</span></h2>
+    <div id="stBody"></div>
   </section>
   </div>
   <div class="stack">
@@ -222,6 +233,7 @@ async function tick() {
     render();
     renderHeightmap();
     renderSpeed();
+    renderTests();
   } catch (e) { showMsg(e.message); }
 }
 
@@ -529,10 +541,22 @@ function diffSource() {
   const ny = a.length, nx = a[0].length;
   const [x0, y0, x1, y1] = pa;
   const dx = (x1 - x0) / (nx - 1), dy = (y1 - y0) / (ny - 1);
+  // points KRAP slope-filled (not measured) in either mesh: left out
+  const filled = new Set();
+  let known = 0;
+  for (const [nm, mat] of [[CMP.a, a], [CMP.b, b]]) {
+    const mk = (S && S.mesh_masks || {})[nm];
+    let sum = 0; for (const r of mat) for (const v of r) sum += v;
+    if (mk && mk.nx === nx && mk.ny === ny && Math.abs(mk.sum - sum) < 1e-3) {
+      known++; for (const [i, j] of mk.filled) filled.add(j * nx + i);
+    }
+  }
+  const skip = (i, j) => filled.has(j * nx + i);
   let d = a.map((r, j) => r.map((v, i) => v - b[j][i]));
   // plane fit d = c + gx*x + gy*y (least squares), for offset and tilt
   let S0 = 0, Sx = 0, Sy = 0, Sxx = 0, Syy = 0, Sxy = 0, Sz = 0, Sxz = 0, Syz = 0;
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    if (skip(i, j)) continue;
     const x = i * dx - (x1 - x0) / 2, y = j * dy - (y1 - y0) / 2, z = d[j][i];
     S0++; Sx += x; Sy += y; Sxx += x * x; Syy += y * y; Sxy += x * y; Sz += z; Sxz += x * z; Syz += y * z;
   }
@@ -544,6 +568,7 @@ function diffSource() {
   for (let j = 0; j < ny; j++) {
     let rm = 0;
     for (let i = 0; i < nx; i++) {
+      if (skip(i, j)) continue;
       const v = d[j][i];
       ss += v * v; worst = Math.max(worst, Math.abs(v));
       const flat = v - (gx * (i * dx - (x1 - x0) / 2) + gy * (j * dy - (y1 - y0) / 2));
@@ -552,19 +577,21 @@ function diffSource() {
     rm /= nx;
     if (j % 2) { odd += rm; no++; } else { even += rm; ne++; }
   }
-  const n = nx * ny;
+  const n = Math.max(1, nx * ny - filled.size);
   // scan lag: a reading delay along X shifts alternate rows opposite ways,
   // so the leftover follows +/- the slope of B, row by row
   let num = 0, den = 0;
   for (let j = 0; j < ny; j++) {
     const sgn = j % 2 ? -1 : 1;
     for (let i = 1; i < nx - 1; i++) {
+      if (skip(i, j) || skip(i + 1, j) || skip(i - 1, j)) continue;
       const g = (b[j][i + 1] - b[j][i - 1]) / (2 * dx);
       const flat = d[j][i] - (gx * (i * dx - (x1 - x0) / 2) + gy * (j * dy - (y1 - y0) / 2));
       num += flat * sgn * g; den += g * g;
     }
   }
   return {profile_name: CMP.a + " − " + CMP.b, probed_matrix: d, mesh_min: [x0, y0], mesh_max: [x1, y1], diff: true,
+          filled: [...filled], known,
           stats: {rms: Math.sqrt(ss / n), worst, off, tiltx: gx * (x1 - x0), tilty: gy * (y1 - y0),
                   flat: Math.sqrt(ssFlat / n), lag: den > 1e-12 ? num / den : null}};
 }
@@ -647,6 +674,46 @@ function renderSpeed() {
   $("spLegend").innerHTML = SP_SERIES.map(s => `<span><i style="background:${s.color}"></i>${s.label}</span>`).join("") +
     `<span><i style="background:#5fe3a1;opacity:.6"></i>pass limits · recommended</span>`;
 }
+// ---- mesh experiments: KRAP_SCAN_TEST and KRAP_MESH_DENSITY results
+let stKey = "";
+function renderTests() {
+  const T = S && S.scan_tests || {};
+  const names = ["direction", "overlap", "height", "density"].filter(n => T[n]);
+  $("stCard").style.display = names.length ? "" : "none";
+  const key = names.map(n => n + T[n].time).join("|");
+  if (key === stKey) return;
+  stKey = key;
+  const um = v => v === null || v === undefined ? "—" : (v * 1000).toFixed(1);
+  const pc = (v, L) => v === null || v === undefined ? "—" : (100 * v / L).toFixed(1) + "%";
+  const title = {direction: "Direction: X vs Y passes", overlap: "Overlap: more runs, same time",
+                 height: "Scan height", density: "Mesh density: how many points"};
+  let h = "";
+  for (const n of names) {
+    const t = T[n], L = t.layer_height || 0.2;
+    h += `<div class="tsub">${title[n]} <span class="muted" style="text-transform:none">${esc(t.time)}${t.profile ? " · from " + esc(t.profile) : ""}</span></div>`;
+    if (n === "density") {
+      for (const sw of ["rows", "both"]) {
+        const rows = t.rows.filter(r => r.sweep === sw);
+        if (!rows.length) continue;
+        const best = sw === "rows" ? t.best_rows : t.best_both;
+        h += `<div class="muted">${sw === "rows" ? "Rows only (scanning probes: points along a row are free)" : "Both directions (point-by-point probes)"}</div>`;
+        h += `<table class="ttab"><tr><th>spacing</th><th>grid</th><th>${sw === "rows" ? "rows · ~time" : "points"}</th><th>99% within</th><th>of layer</th><th>max</th></tr>` +
+          rows.map(r => `<tr class="${best && r.spacing === best.spacing ? "best" : r.within ? "" : "over"}"><td>${r.spacing} mm</td><td>${r.x_count}×${r.y_count}</td>` +
+            `<td>${sw === "rows" ? r.rows + " · " + Math.round(r.scan_seconds) + " s" : r.points}</td><td>${um(r.p99)}</td><td>${pc(r.p99, L)}</td><td>${um(r.max)}</td></tr>`).join("") + "</table>";
+      }
+      h += `<ul class="tnotes"><li>Green: the widest spacing where it and every finer one keep 99% of points within ${um(t.tolerance)} µm.</li>` +
+           `<li>Measured against the dense mesh itself, so the probe's own noise is in every number. Times are rough.</li></ul>`;
+      continue;
+    }
+    const extra = n === "height";
+    h += `<table class="ttab"><tr><th></th><th>avg µm</th><th>max µm</th><th>max of layer</th>${extra ? "<th>features read</th><th>max after</th>" : "<th>time</th>"}</tr>` +
+      t.rows.map(r => `<tr><td>${esc(r.label)}</td><td>${um(r.avg)}</td><td>${um(r.max)}</td><td>${pc(r.max, L)}</td>` +
+        (extra ? `<td>${r.gain === undefined ? "—" : (r.gain >= 0 ? "+" : "") + (100 * r.gain).toFixed(1) + "%"}</td><td>${um(r.max_after_gain)}</td>`
+               : `<td>${r.seconds === null || r.seconds === undefined ? "—" : Math.round(r.seconds) + " s"}</td>`) + "</tr>").join("") + "</table>";
+    if (t.notes && t.notes.length) h += `<ul class="tnotes">${t.notes.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`;
+  }
+  $("stBody").innerHTML = h;
+}
 function spIndex(ev) {
   if (!spGeo || !spGeo.n) return -1;
   const svg = $("spChart"), pt = svg.createSVGPoint();
@@ -699,7 +766,7 @@ function renderHeightmap() {
   const cv = $("hm");
   const w = Math.max(cv.parentElement.clientWidth - 32, 200);
   const key = ok ? [SRC.profile_name, SRC.mesh_min, SRC.mesh_max, m.length, m[0].length, m[0][0], m[m.length-1][m[0].length-1],
-                    SRC.diff ? "diff" : JSON.stringify((S && S.mesh_masks || {})[SRC.profile_name] || null), showFilled, w].join("|") : "none|" + w;
+                    SRC.diff ? "diff" + (SRC.filled || []).length : JSON.stringify((S && S.mesh_masks || {})[SRC.profile_name] || null), showFilled, w].join("|") : "none|" + w;
   if (key === hmKey) return;
   hmKey = key;
   if (!ok) {
@@ -713,7 +780,10 @@ function renderHeightmap() {
   const mk = SRC.diff ? null : (S && S.mesh_masks || {})[SRC.profile_name];
   const filled = new Set();
   let maskNote = "";
-  if (SRC.diff) maskNote = "";
+  if (SRC.diff) {
+    for (const k of SRC.filled || []) filled.add(k);
+    maskNote = filled.size ? `${filled.size} slope-filled points left out of the numbers` : "";
+  }
   else if (mk && mk.nx === nx && mk.ny === ny && Math.abs(mk.sum - sum) < 1e-3)
     for (const [i, j] of mk.filled) filled.add(j * nx + i);
   else
@@ -786,7 +856,9 @@ function renderHeightmap() {
       `<span>offset removed ${um(t.off)}</span>` +
       `<span>tilt X <b>${um(t.tiltx)}</b> · Y <b>${um(t.tilty)}</b> <span class="muted">(drift)</span></span>` +
       `<span>scan lag <b>${t.lag === null ? "—" : (t.lag >= 0 ? "+" : "") + t.lag.toFixed(2) + " mm"}</b> <span class="muted">(reading delay along X)</span></span>` +
-      `<span>RMS without tilt ${um(t.flat)}</span>`;
+      `<span>RMS without tilt ${um(t.flat)}</span>` +
+      `<span class="muted">${filled.size ? filled.size + " slope-filled points left out" :
+         SRC.known < 2 ? "slope-filled points unknown for " + (SRC.known ? "one mesh" : "these meshes") + ": every point counted" : ""}</span>`;
     return;
   }
   $("hmStats").innerHTML =

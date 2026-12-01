@@ -1140,6 +1140,7 @@ class KRAP:
         self.plan = {}
         self.last_mesh = None
         self.speed_test = None      # last scan speed test, this session
+        self.scan_tests = {}        # last mesh experiments, this session
         self.applied = {}
         self._apply_placeholders(config)
         self.mesh_cfg = self._read_mesh_config(config)
@@ -1151,7 +1152,8 @@ class KRAP:
         for name in ("KRAP_ZONES", "KRAP_SET", "KRAP_TEST", "KRAP_MESH",
                      "KRAP_CALC", "KRAP_QGL_CORNERS",
                      "KRAP_QGL_LOG", "KRAP_EXPORT", "KRAP_CENTER",
-                     "KRAP_SCAN_SPEED_TEST"):
+                     "KRAP_SCAN_SPEED_TEST", "KRAP_SCAN_TEST",
+                     "KRAP_MESH_DENSITY"):
             self.gcode.register_command(
                 name, getattr(self, "cmd_" + name),
                 desc=getattr(self, "cmd_" + name + "_help"))
@@ -1742,6 +1744,7 @@ class KRAP:
             "mesh_masks": self.mesh_masks,
             "printing_guard": self._printing_guard(),
             "speed_test": self.speed_test,
+            "scan_tests": self.scan_tests,
             "files_folder": self.files_folder(),
         }
         st.update(self.plan)
@@ -3021,6 +3024,78 @@ class KRAP:
                 logging.exception("KRAP: could not write %s", name)
         return written
 
+    def _test_area(self, gcmd, bm, inset=0.):
+        """The scan test area: up to WIDTH x HEIGHT (200 x 120) in the middle
+        of the zone-safe mesh area, kept `inset` mm inside it, and including
+        the mesh's zero reference (Beacon and bed_mesh want to measure it).
+        Returns (area, rows, cols, along_y)."""
+        safe, _ = self.planner.plan_mesh(self._zone_list())
+        if safe is None:
+            raise gcmd.error("KRAP: no zone-safe area to scan")
+        safe = Rect(safe.x0 + inset, safe.y0 + inset,
+                    safe.x1 - inset, safe.y1 - inset)
+        if safe.x1 - safe.x0 < 20. or safe.y1 - safe.y0 < 10.:
+            raise gcmd.error("KRAP: the zone-safe area is too small to test")
+        w = min(gcmd.get_float("WIDTH", 200., above=20.), safe.x1 - safe.x0)
+        h = min(gcmd.get_float("HEIGHT", 120., above=10.), safe.y1 - safe.y0)
+        cx, cy = (safe.x0 + safe.x1) / 2., (safe.y0 + safe.y1) / 2.
+        zr = self._zero_ref(bm)
+        if zr is not None:
+            cx = min(max(cx, zr[0] - w / 2. + 2.), zr[0] + w / 2. - 2.)
+            cy = min(max(cy, zr[1] - h / 2. + 2.), zr[1] + h / 2. - 2.)
+            cx = min(max(cx, safe.x0 + w / 2.), safe.x1 - w / 2.)
+            cy = min(max(cy, safe.y0 + h / 2.), safe.y1 - h / 2.)
+        area = Rect(cx - w / 2., cy - h / 2., cx + w / 2., cy + h / 2.)
+        rows = gcmd.get_int("ROWS", 9, minval=3)
+        along_y = self.machine.direction == "y"
+        cols = max(5, int(round((h if along_y else w) / 10.)) + 1)
+        return area, rows, cols, along_y
+
+    def _test_scan(self, base, backend, speed, name, log_scans, runs=1,
+                   label=None):
+        """One test scan into profile `name`, quietly (the probe's own
+        messages go to the log entry, not the console). Returns the
+        matrix and seconds taken."""
+        if backend == "beacon":
+            extra = "SPEED=%.1f RUNS=%d" % (speed, runs)
+        else:
+            extra = "METHOD=rapid_scan SCAN_SPEED=%.1f" % speed
+        entry = {"profile": name, "speed": speed,
+                 "time": time.strftime("%H:%M:%S"),
+                 "temps_start": self._temps(), "messages": []}
+        if runs != 1:
+            entry["runs"] = runs
+        if label:
+            entry["label"] = label
+        orig_respond = self.gcode.respond_info
+
+        def respond(msg, log=True):
+            entry["messages"].append(msg)
+            logging.info("KRAP scan test: %s", msg)
+        t0 = self.reactor.monotonic()
+        self._probing += 1
+        self.gcode.respond_info = respond
+        try:
+            self.gcode.run_script_from_command(
+                "%s %s PROFILE=%s" % (base, extra, name))
+        finally:
+            self.gcode.respond_info = orig_respond
+            self._probing -= 1
+        secs = self.reactor.monotonic() - t0
+        bm = self.printer.lookup_object("bed_mesh")
+        m = [list(r) for r in bm.get_mesh().get_probed_matrix()]
+        entry.update({"seconds": round(secs, 2),
+                      "temps_end": self._temps(), "matrix": m})
+        text = "\n".join(entry["messages"])
+        for key, pat in (("samples", r"Sampled (\d+) total points"),
+                         ("invalid", r"Encountered (\d+) invalid"),
+                         ("clusters", r"binned in (\d+) clusters")):
+            hit = re.search(pat, text)
+            if hit:
+                entry[key] = int(hit.group(1))
+        log_scans.append(entry)
+        return m, secs
+
     def _speed_profiles(self, bm):
         st = bm.get_status(self.reactor.monotonic())
         return sorted(n for n in (st.get("profiles") or {})
@@ -3045,25 +3120,7 @@ class KRAP:
             raise gcmd.error("KRAP: home all axes first")
         bm = self.printer.lookup_object("bed_mesh")
         vmax, accel = st["max_velocity"], st["max_accel"]
-        # test area: the middle of the zone-safe mesh area
-        safe, _ = self.planner.plan_mesh(self._zone_list())
-        if safe is None:
-            raise gcmd.error("KRAP: no zone-safe area to scan")
-        w = min(gcmd.get_float("WIDTH", 200., above=20.), safe.x1 - safe.x0)
-        h = min(gcmd.get_float("HEIGHT", 120., above=10.), safe.y1 - safe.y0)
-        cx, cy = (safe.x0 + safe.x1) / 2., (safe.y0 + safe.y1) / 2.
-        # keep the mesh's zero reference inside the test area (Beacon and
-        # bed_mesh want to measure it)
-        zr = self._zero_ref(bm)
-        if zr is not None:
-            cx = min(max(cx, zr[0] - w / 2. + 2.), zr[0] + w / 2. - 2.)
-            cy = min(max(cy, zr[1] - h / 2. + 2.), zr[1] + h / 2. - 2.)
-            cx = min(max(cx, safe.x0 + w / 2.), safe.x1 - w / 2.)
-            cy = min(max(cy, safe.y0 + h / 2.), safe.y1 - h / 2.)
-        area = Rect(cx - w / 2., cy - h / 2., cx + w / 2., cy + h / 2.)
-        rows = gcmd.get_int("ROWS", 9, minval=3)
-        along_y = self.machine.direction == "y"
-        cols = max(5, int(round((h if along_y else w) / 10.)) + 1)
+        area, rows, cols, along_y = self._test_area(gcmd, bm)
         ref_speed = gcmd.get_float("REF_SPEED", 20., above=0.)
         tol = gcmd.get_float("TOLERANCE", 0.010, above=0.)
         max_dev = gcmd.get_float("MAX_DEVIATION", 0.025, above=0.)
@@ -3093,42 +3150,7 @@ class KRAP:
         log_scans = []
 
         def scan(speed, name):
-            if backend == "beacon":
-                extra = "SPEED=%.1f RUNS=1" % speed
-            else:
-                extra = "METHOD=rapid_scan SCAN_SPEED=%.1f" % speed
-            entry = {"profile": name, "speed": speed,
-                     "time": time.strftime("%H:%M:%S"),
-                     "temps_start": self._temps(), "messages": []}
-            # keep what the probe reports (sample counts, invalid samples)
-            # for the log, without repeating it in the console every scan
-            orig_respond = self.gcode.respond_info
-
-            def respond(msg, log=True):
-                entry["messages"].append(msg)
-                logging.info("KRAP speed test: %s", msg)
-            t0 = self.reactor.monotonic()
-            self._probing += 1
-            self.gcode.respond_info = respond
-            try:
-                self.gcode.run_script_from_command(
-                    "%s %s PROFILE=%s" % (base, extra, name))
-            finally:
-                self.gcode.respond_info = orig_respond
-                self._probing -= 1
-            secs = self.reactor.monotonic() - t0
-            m = [list(r) for r in bm.get_mesh().get_probed_matrix()]
-            entry.update({"seconds": round(secs, 2),
-                          "temps_end": self._temps(), "matrix": m})
-            text = "\n".join(entry["messages"])
-            for key, pat in (("samples", r"Sampled (\d+) total points"),
-                             ("invalid", r"Encountered (\d+) invalid"),
-                             ("clusters", r"binned in (\d+) clusters")):
-                hit = re.search(pat, text)
-                if hit:
-                    entry[key] = int(hit.group(1))
-            log_scans.append(entry)
-            return m, secs
+            return self._test_scan(base, backend, speed, name, log_scans)
 
         gcmd.respond_info(
             "KRAP scan speed test (%s): %s, %d x %d points, %d speeds after"
@@ -3268,6 +3290,571 @@ class KRAP:
                 " and ".join(files), self._where()))
         lines.append("  each scan is kept as a krap_speed_* mesh; remove them"
                      " with KRAP_SCAN_SPEED_TEST CLEAR=1 before SAVE_CONFIG")
+        gcmd.respond_info("\n".join(lines))
+
+    # ---- mesh experiments: direction, overlap, height, density ----------
+    cmd_KRAP_SCAN_TEST_help = (
+        "Mesh scan experiments: TEST=direction (X vs Y passes, crossed),"
+        " TEST=overlap (more runs at higher speed vs one run),"
+        " TEST=height (scan height changes Beacon's readings?). CLEAR=1"
+        " removes the krap_test_* meshes")
+
+    def _mesh_speed(self, bm):
+        """The configured mesh scan speed ([bed_mesh] speed)."""
+        h = self._beacon_helper()
+        for obj, attr in ((h, "speed"), (getattr(bm, "bmc", None), "speed")):
+            v = getattr(obj, attr, None)
+            if isinstance(v, (int, float)) and v > 0:
+                return float(v)
+        return 100.
+
+    def _test_profiles(self, bm, prefix="krap_test_"):
+        st = bm.get_status(self.reactor.monotonic())
+        return sorted(n for n in (st.get("profiles") or {})
+                      if n.startswith(prefix))
+
+    @staticmethod
+    def _avg_matrix(ms):
+        return [[sum(vals) / len(vals) for vals in zip(*rows)]
+                for rows in zip(*ms)]
+
+    @staticmethod
+    def _gain_fit(m, ref, dx, dy):
+        """Fit m - ref = g * (ref's own shape) + plane: g > 0 means the
+        bed's features read larger in m. Returns (g, rms_left, max_left,
+        shape_range) in mm (g as a fraction)."""
+        ny, nx = len(ref), len(ref[0])
+        cx, cy = (nx - 1) * dx / 2., (ny - 1) * dy / 2.
+        mean = sum(v for r in ref for v in r) / float(nx * ny)
+        rows = []
+        for j in range(ny):
+            for i in range(nx):
+                rows.append(((ref[j][i] - mean), 1., i * dx - cx,
+                             j * dy - cy, m[j][i] - ref[j][i]))
+        # normal equations, 4 unknowns: g, c, bx, by
+        n = 4
+        A = [[0.] * n for _ in range(n)]
+        b = [0.] * n
+        for r in rows:
+            for p in range(n):
+                b[p] += r[p] * r[4]
+                for q in range(n):
+                    A[p][q] += r[p] * r[q]
+        # gaussian elimination
+        for c in range(n):
+            piv = max(range(c, n), key=lambda k: abs(A[k][c]))
+            A[c], A[piv] = A[piv], A[c]
+            b[c], b[piv] = b[piv], b[c]
+            if abs(A[c][c]) < 1e-15:
+                return None
+            for k in range(c + 1, n):
+                f = A[k][c] / A[c][c]
+                for q in range(c, n):
+                    A[k][q] -= f * A[c][q]
+                b[k] -= f * b[c]
+        x = [0.] * n
+        for c in range(n - 1, -1, -1):
+            x[c] = (b[c] - sum(A[c][q] * x[q] for q in range(c + 1, n))) \
+                / A[c][c]
+        left = [r[4] - sum(x[p] * r[p] for p in range(n)) for r in rows]
+        shape = [r[0] for r in rows]
+        return (x[0], math.sqrt(sum(v * v for v in left) / len(left)),
+                max(abs(v) for v in left), max(shape) - min(shape))
+
+    def _write_test_files(self, stem, data, rows, cols):
+        """<stem>.json (everything) and <stem>.csv (rows x cols)."""
+        import json
+        if not self.data_dir:
+            return []
+
+        def cell(v):
+            if v is None:
+                return ""
+            if isinstance(v, bool):
+                return "yes" if v else "no"
+            if isinstance(v, float):
+                return "%.6g" % v
+            return str(v).replace(",", ";")
+        csv = ",".join(cols) + "\n" + "".join(
+            ",".join(cell(r.get(c)) for c in cols) + "\n" for r in rows)
+        written = []
+        for name, body in ((stem + ".json", json.dumps(data)),
+                           (stem + ".csv", csv)):
+            path = os.path.join(self.data_dir, name)
+            try:
+                with open(path + ".tmp", "w") as f:
+                    f.write(body)
+                os.replace(path + ".tmp", path)
+                written.append(name)
+            except (IOError, OSError):
+                logging.exception("KRAP: could not write %s", name)
+        return written
+
+    def _result_line(self, label, dg, layer, secs=None, width=22):
+        if dg is None:
+            return "  %-*s incomplete mesh" % (width, label)
+        return "  %-*s avg %.4f  max %.4f mm (%.1f%% of a %g mm layer)%s" % (
+            width, label, dg["avg_flat"], dg["max_flat"],
+            100. * dg["max_flat"] / layer, layer,
+            "  %.0f s" % secs if secs is not None else "")
+
+    @staticmethod
+    def _row(label, dg, secs=None, **extra):
+        r = {"label": label, "seconds": None if secs is None
+             else round(secs, 2)}
+        if dg:
+            r.update({"avg": dg["avg_flat"], "max": dg["max_flat"],
+                      "rms": dg["rms_flat"], "ends": dg["rms_ends"],
+                      "middle": dg["rms_middle"], "offset": dg["offset"],
+                      "tilt_x": dg["tilt_x"], "tilt_y": dg["tilt_y"]})
+        r.update(extra)
+        return r
+
+    def cmd_KRAP_SCAN_TEST(self, gcmd):
+        bm = self.printer.lookup_object("bed_mesh")
+        if gcmd.get_int("CLEAR", 0):
+            names = self._test_profiles(bm)
+            for n in names:
+                self.gcode.run_script_from_command(
+                    "BED_MESH_PROFILE REMOVE=%s" % n)
+            gcmd.respond_info("KRAP: removed %d scan test meshes"
+                              % len(names))
+            return
+        test = gcmd.get("TEST", "").lower()
+        if test not in ("direction", "overlap", "height"):
+            raise gcmd.error("KRAP: TEST=direction, overlap or height"
+                             " (KRAP_MESH_DENSITY works out how many points"
+                             " a mesh needs)")
+        backend = self._scan_backend()
+        if backend is None:
+            raise gcmd.error("KRAP: no scanning probe found (needs Beacon in"
+                             " proximity mode, or a probe with rapid_scan)")
+        helper = self._beacon_helper() if backend == "beacon" else None
+        if test == "direction" and helper is None:
+            raise gcmd.error("KRAP: the direction test needs Beacon (other"
+                             " probes only scan along X)")
+        th = self.printer.lookup_object("toolhead")
+        st = th.get_status(self.reactor.monotonic())
+        if any(a not in st["homed_axes"] for a in "xyz"):
+            raise gcmd.error("KRAP: home all axes first")
+        vmax = st["max_velocity"]
+        # scanning the other way swings past the area's ends in the other
+        # axis too: keep some room
+        area, rows, cols, along_y = self._test_area(
+            gcmd, bm, inset=10. if test == "direction" else 0.)
+        count = (rows, cols) if along_y else (cols, rows)
+        base = "%s MESH_MIN=%.3f,%.3f MESH_MAX=%.3f,%.3f PROBE_COUNT=%d,%d" % (
+            self.mesh_base, area.x0, area.y0, area.x1, area.y1,
+            count[0], count[1])
+        gdx = (area.x1 - area.x0) / (count[0] - 1)
+        gdy = (area.y1 - area.y0) / (count[1] - 1)
+        layer = gcmd.get_float("LAYER_HEIGHT", 0.2, above=0.)
+        ref_speed = gcmd.get_float("REF_SPEED", 20., above=0.)
+        speed = min(gcmd.get_float("SPEED", self._mesh_speed(bm), above=0.),
+                    vmax)
+        prev = bm.get_status(self.reactor.monotonic()).get("profile_name")
+        tag = {"direction": "dir", "overlap": "ovl", "height": "hgt"}[test]
+        for n in self._test_profiles(bm, "krap_test_%s_" % tag):
+            self.gcode.run_script_from_command("BED_MESH_PROFILE REMOVE=%s"
+                                               % n)
+        log_scans, rows_out, notes = [], [], []
+
+        def scan(v, name, runs=1, ay=along_y):
+            m, secs = self._test_scan(base, backend, v, "krap_test_%s_%s"
+                                      % (tag, name), log_scans, runs=runs)
+            return m, secs
+
+        def stats(m, ref, ay=along_y):
+            if m is None or len(m) != len(ref) or \
+                    any(len(a) != len(b) for a, b in zip(m, ref)):
+                return None
+            return self._diff_stats(m, ref, gdx, gdy, ay)
+
+        def refs():
+            r1, _t = scan(ref_speed, "ref_a")
+            r2, _t = scan(ref_speed, "ref_b")
+            dg = stats(r2, r1)
+            noise = dg["rms_flat"] / math.sqrt(2.) if dg else 0.
+            return self._avg_matrix([r1, r2]), noise
+
+        gcmd.respond_info("KRAP scan test: %s (%s), %s, %d x %d points" % (
+            test, backend, area.fmt(), cols, rows))
+        try:
+            if test == "direction":
+                main = helper.dir
+                other = "x" if main == "y" else "y"
+                ref, noise = refs()
+                old = helper.dir
+                m = {}
+                secs = {}
+                try:
+                    # alternate so drift doesn't favour one direction
+                    for key, d in (("%s1" % main, main), ("%s1" % other, other),
+                                   ("%s2" % main, main), ("%s2" % other, other)):
+                        helper.dir = d
+                        m[key], secs[key] = scan(speed, key)
+                finally:
+                    helper.dir = old
+                a1, b1 = "%s1" % main, "%s1" % other
+                a2, b2 = "%s2" % main, "%s2" % other
+                ay_other = other == "y"
+                cases = [
+                    ("%s pass" % main.upper(), stats(m[a1], ref), secs[a1]),
+                    ("%s pass" % other.upper(), stats(m[b1], ref, ay_other),
+                     secs[b1]),
+                    ("%s twice (averaged)" % main.upper(),
+                     stats(self._avg_matrix([m[a1], m[a2]]), ref),
+                     secs[a1] + secs[a2]),
+                    ("%s + %s crossed" % (main.upper(), other.upper()),
+                     stats(self._avg_matrix([m[a1], m[b1]]), ref),
+                     secs[a1] + secs[b1]),
+                    ("all four averaged",
+                     stats(self._avg_matrix([m[a1], m[b1], m[a2], m[b2]]),
+                           ref), sum(secs.values()))]
+                for label, dg, sc in cases:
+                    rows_out.append(self._row(label, dg, sc))
+                    gcmd.respond_info(self._result_line(label, dg, layer, sc))
+                dd = stats(self._avg_matrix([m[b1], m[b2]]),
+                           self._avg_matrix([m[a1], m[a2]]), ay_other)
+                if dd:
+                    notes.append("%s vs %s passes differ by %.4f mm RMS"
+                                 " (drift removed): the part of the error"
+                                 " that depends on direction" % (
+                                     other.upper(), main.upper(),
+                                     dd["rms_flat"]))
+                notes.append("speed %.0f mm/s; reference: two slow scans at"
+                             " %.0f mm/s (probe noise %.4f mm)"
+                             % (speed, ref_speed, noise))
+            elif test == "overlap":
+                ref, noise = refs()
+                raw = gcmd.get("RUNS", "1,2,3")
+                runs_list = sorted({max(1, int(v)) for v in raw.split(",")})
+                for n in runs_list:
+                    v = min(speed * n, vmax)
+                    if backend == "beacon":
+                        mm, sc = scan(v, "%dx%04d" % (n, round(v)), runs=n)
+                        how = "%d run%s at %.0f" % (n, "s" if n > 1 else "", v)
+                    else:
+                        # no RUNS on rapid_scan: average our own scans
+                        ms, sc = [], 0.
+                        for k in range(n):
+                            mk, s1 = scan(v, "%dx%04d_%d" % (n, round(v), k))
+                            ms.append(mk)
+                            sc += s1
+                        mm = self._avg_matrix(ms)
+                        how = "%d scan%s at %.0f" % (n, "s" if n > 1 else "",
+                                                     v)
+                    dg = stats(mm, ref)
+                    rows_out.append(self._row(how, dg, sc, runs=n, speed=v))
+                    gcmd.respond_info(self._result_line(how, dg, layer, sc))
+                    if n > 1:
+                        # the same speed once, to see what the extra runs buy
+                        m1, s1 = scan(v, "1x%04d" % round(v))
+                        dg1 = stats(m1, ref)
+                        lab = "1 run at %.0f" % v
+                        rows_out.append(self._row(lab, dg1, s1, runs=1,
+                                                  speed=v))
+                        gcmd.respond_info(self._result_line(lab, dg1, layer,
+                                                            s1))
+                notes.append("each line is compared with two slow scans at"
+                             " %.0f mm/s (probe noise %.4f mm); N runs at"
+                             " N x speed take about as long as 1 run" % (
+                                 ref_speed, noise))
+                if backend == "beacon":
+                    notes.append("Beacon reverses the path on every other run"
+                                 " and takes the median of all readings at"
+                                 " each point")
+            else:
+                hspeed = min(gcmd.get_float("SPEED", 50., above=0.), vmax)
+                raw = gcmd.get("HEIGHTS", None)
+                if helper is not None:
+                    beacon = helper.beacon
+                    now = float(beacon.trigger_distance)
+                    model = getattr(beacon, "model", None)
+                    lo = getattr(model, "min_z", None)
+                    hi = getattr(model, "max_z", None)
+                else:
+                    beacon, now, lo, hi = None, None, None, None
+                if raw:
+                    heights = [float(v) for v in raw.split(",")]
+                elif now is not None:
+                    heights = [now - 0.5, now + 1.0]
+                else:
+                    raise gcmd.error("KRAP: give HEIGHTS=2,1.5,3 (scan"
+                                     " heights in mm)")
+                if now is None:
+                    now = heights[0]
+                    heights = heights[1:]
+                ok = []
+                for z in heights:
+                    if lo is not None and hi is not None and \
+                            not (lo + 0.1 <= z <= hi - 0.1):
+                        notes.append("skipped %.2f mm: outside the probe's"
+                                     " calibrated range %.2f-%.2f" % (
+                                         z, lo, hi))
+                        continue
+                    if z < 0.5:
+                        notes.append("skipped %.2f mm: too close to the bed"
+                                     % z)
+                        continue
+                    if abs(z - now) > 1e-6:
+                        ok.append(z)
+                if not ok:
+                    raise gcmd.error("KRAP: no usable scan heights (%s)"
+                                     % "; ".join(notes))
+
+                def at(z, name):
+                    if beacon is not None:
+                        old = beacon.trigger_distance
+                        beacon.trigger_distance = z
+                        try:
+                            return scan(hspeed, name)
+                        finally:
+                            beacon.trigger_distance = old
+                    nonlocal_base = base
+                    m_, s_ = self._test_scan(
+                        nonlocal_base + " HORIZONTAL_MOVE_Z=%.3f" % z,
+                        backend, hspeed, "krap_test_%s_%s" % (tag, name),
+                        log_scans)
+                    return m_, s_
+                h1, _s = at(now, "%03d_a" % round(now * 100))
+                others = {}
+                for z in ok:
+                    others[z] = at(z, "%03d" % round(z * 100))[0]
+                h2, _s = at(now, "%03d_b" % round(now * 100))
+                ref = self._avg_matrix([h1, h2])
+                rep = stats(h2, h1)
+                noise = rep["rms_flat"] / math.sqrt(2.) if rep else 0.
+                for z in ok:
+                    dg = stats(others[z], ref)
+                    fit = self._gain_fit(others[z], ref, gdx, gdy)
+                    label = "%.2f mm vs %.2f" % (z, now)
+                    extra = {}
+                    if fit:
+                        extra = {"height": z, "gain": fit[0],
+                                 "rms_after_gain": fit[1],
+                                 "max_after_gain": fit[2]}
+                    rows_out.append(self._row(label, dg, None, **extra))
+                    gcmd.respond_info(self._result_line(label, dg, layer))
+                    if fit:
+                        gcmd.respond_info(
+                            "      bed features read %+.1f%% %s; with that"
+                            " taken out, max %.4f mm left" % (
+                                100. * fit[0], "larger" if fit[0] >= 0
+                                else "smaller", fit[2]))
+                shape = self._gain_fit(ref, ref, gdx, gdy)
+                notes.append(
+                    "scans at %.0f mm/s; %.2f mm scanned twice (start and"
+                    " end), repeat noise %.4f mm; the bed's shape here spans"
+                    " %.3f mm, so 1%% gain is %.4f mm" % (
+                        hspeed, now, noise, shape[3] if shape else 0.,
+                        (shape[3] if shape else 0.) / 100.))
+        finally:
+            try:
+                if prev and not prev.startswith("krap_"):
+                    self.gcode.run_script_from_command(
+                        "BED_MESH_PROFILE LOAD=%s" % prev)
+                else:
+                    self.gcode.run_script_from_command("BED_MESH_CLEAR")
+            except Exception:
+                logging.exception("KRAP: could not restore the mesh")
+        for n in notes:
+            gcmd.respond_info("  " + n)
+        cols_csv = ["label", "seconds", "avg", "max", "rms", "ends", "middle",
+                    "offset", "tilt_x", "tilt_y", "runs", "speed", "height",
+                    "gain", "rms_after_gain", "max_after_gain"]
+        files = self._write_test_files(
+            "krap_scan_test_" + test,
+            {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "test": test,
+             "backend": backend, "area": area.as_list(),
+             "probe_count": list(count), "layer_height": layer,
+             "results": rows_out, "notes": notes, "scans": log_scans},
+            rows_out, cols_csv)
+        self.scan_tests[test] = {
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"), "backend": backend,
+            "layer_height": layer, "rows": rows_out, "notes": notes}
+        gcmd.respond_info(
+            "  avg/max: difference from the reference in mm, drift removed."
+            "%s Meshes kept as krap_test_%s_* (KRAP_SCAN_TEST CLEAR=1 removes"
+            " them before SAVE_CONFIG)" % (
+                " Details: %s in %s." % (" and ".join(files), self._where())
+                if files else "", tag))
+
+    cmd_KRAP_MESH_DENSITY_help = (
+        "How many mesh points are really needed: thins out a dense saved"
+        " mesh and measures how far Klipper's interpolation of the thinner"
+        " mesh lands from the measured points. PROFILE= TOLERANCE=0.010"
+        " SPACINGS=5,7.5,10,...")
+
+    def _zmesh_class(self, bm):
+        zm = bm.get_mesh()
+        if zm is not None:
+            return type(zm)
+        import sys
+        mod = sys.modules.get(type(bm).__module__)
+        return getattr(mod, "ZMesh", None)
+
+    def cmd_KRAP_MESH_DENSITY(self, gcmd):
+        bm = self.printer.lookup_object("bed_mesh")
+        st = bm.get_status(self.reactor.monotonic())
+        name = gcmd.get("PROFILE", st.get("profile_name") or "default")
+        prof = (st.get("profiles") or {}).get(name)
+        if not prof or not prof.get("points"):
+            raise gcmd.error("KRAP: no saved mesh profile '%s'. Make a dense"
+                             " one first, e.g. BED_MESH_CALIBRATE"
+                             " PROBE_COUNT=51,71 PROFILE=dense" % name)
+        ZMesh = self._zmesh_class(bm)
+        if ZMesh is None:
+            raise gcmd.error("KRAP: can't find Klipper's mesh code")
+        pts = [list(r) for r in prof["points"]]
+        mp = dict(prof["mesh_params"])
+
+        def make(params, matrix):
+            try:
+                z = ZMesh(params, None)
+            except TypeError:
+                z = ZMesh(params)
+            z.build_mesh(matrix)
+            return z
+        ny, nx = len(pts), len(pts[0])
+        x0, x1 = float(mp["min_x"]), float(mp["max_x"])
+        y0, y1 = float(mp["min_y"]), float(mp["max_y"])
+        dx, dy = (x1 - x0) / (nx - 1), (y1 - y0) / (ny - 1)
+        dense = make(mp, pts)
+        # slope-filled points weren't measured: don't judge against them
+        filled = set()
+        mk = self.mesh_masks.get(name)
+        if mk and mk.get("nx") == nx and mk.get("ny") == ny and abs(
+                mk.get("sum", 0.) - sum(v for r in pts for v in r)) < 1e-3:
+            filled = {(i, j) for i, j in mk.get("filled", [])}
+        else:
+            # no record: leave out points the probe can't reach (inside a
+            # red zone, at the probe's offset), which were filled in
+            ox, oy = self.machine.offset
+            zones = self._zone_list()
+            filled = {(i, j) for j in range(ny) for i in range(nx)
+                      if any(z.contains((x0 + i * dx - ox, y0 + j * dy - oy),
+                                        2) for z in zones)}
+        tol = gcmd.get_float("TOLERANCE", 0.010, above=0.)
+        layer = gcmd.get_float("LAYER_HEIGHT", 0.2, above=0.)
+        raw = gcmd.get("SPACINGS", "5,7.5,10,12.5,15,20,25,30,40,50")
+        spacings = sorted(float(v) for v in raw.split(","))
+        along_y = self.machine.direction == "y"
+        speed = gcmd.get_float("SPEED", self._mesh_speed(bm), above=0.)
+        span_rows = (x1 - x0) if along_y else (y1 - y0)  # rows stack this way
+        row_len = (y1 - y0) if along_y else (x1 - x0)
+
+        def counts(sx, sy):
+            return (max(3, int(round((x1 - x0) / sx)) + 1),
+                    max(3, int(round((y1 - y0) / sy)) + 1))
+
+        def judge(cx, cy):
+            p = dict(mp)
+            p.update({"x_count": cx, "y_count": cy})
+            if min(cx, cy) < 4:
+                p["algo"] = "lagrange"
+            sx, sy = (x1 - x0) / (cx - 1), (y1 - y0) / (cy - 1)
+            coarse = [[dense.calc_z(x0 + i * sx, y0 + j * sy)
+                       for i in range(cx)] for j in range(cy)]
+            zc = make(p, coarse)
+            errs = [zc.calc_z(x0 + i * dx, y0 + j * dy) - pts[j][i]
+                    for j in range(ny) for i in range(nx)
+                    if (i, j) not in filled]
+            rms = math.sqrt(sum(e * e for e in errs) / len(errs))
+            a = sorted(abs(e) for e in errs)
+            return rms, a[-1], a[min(len(a) - 1, int(0.99 * len(a)))]
+
+        dense_step = dy if not along_y else dx
+        gcmd.respond_info(
+            "KRAP mesh density from '%s' (%d x %d points, %.1f x %.1f mm"
+            " apart%s). Gap between a thinner mesh and the measured points:"
+            " 99%% of points are within the first figure" % (
+                name, nx, ny, dx, dy, ", %d unmeasured points left out"
+                % len(filled) if filled else ""))
+        rows_out = []
+        best_rows = best_both = None
+        broken = set()
+        # scanning probes: points along a row are nearly free, rows cost
+        # time. So: thin out the rows only, then both directions
+        for sweep in ("rows", "both"):
+            gcmd.respond_info("  %s:" % ("rows only (scanning probes: points"
+                                         " along each row are free)"
+                                         if sweep == "rows" else
+                                         "both directions (point-by-point"
+                                         " probes)"))
+            for s in spacings:
+                if s < min(dx, dy) - 1e-6 if sweep == "both" else \
+                        s < dense_step - 1e-6:
+                    continue
+                if sweep == "rows":
+                    cx, cy = (counts(s, 1.)[0], ny) if along_y else \
+                        (nx, counts(1., s)[1])
+                else:
+                    cx, cy = counts(s, s)
+                if cx > nx or cy > ny:
+                    continue
+                rms, mx, p99 = judge(cx, cy)
+                nrows = cx if along_y else cy
+                secs = nrows * (row_len + 40.) / speed + 2.
+                # judged on the 99th percentile (single noisy points
+                # shouldn't decide it), and only while every finer spacing
+                # passed too
+                ok = p99 <= tol and sweep not in broken
+                if not ok:
+                    broken.add(sweep)
+                r = {"sweep": sweep, "spacing": s, "x_count": cx,
+                     "y_count": cy, "points": cx * cy, "rows": nrows,
+                     "scan_seconds": round(secs, 1), "rms": rms, "p99": p99,
+                     "max": mx, "pct_layer": 100. * p99 / layer,
+                     "within": ok}
+                rows_out.append(r)
+                if ok:
+                    if sweep == "rows":
+                        best_rows = r
+                    else:
+                        best_both = r
+                gcmd.respond_info(
+                    "    %5.1f mm  %3d x %-3d %s  99%% within %.4f (%.1f%% of"
+                    " a %g mm layer)  max %.4f mm%s" % (
+                        s, cx, cy, "%3d rows ~%3.0f s" % (nrows, secs)
+                        if sweep == "rows" else "%5d points" % (cx * cy),
+                        p99, 100. * p99 / layer, layer, mx,
+                        "" if ok else "  over"))
+        lines = []
+        if best_rows:
+            lines.append("KRAP: a scanning probe needs rows about %.1f mm"
+                         " apart: PROBE_COUNT=%d,%d keeps 99%% of points"
+                         " within %.3f mm (about %.0f s at %.0f mm/s, vs %.0f"
+                         " s now)" % (best_rows["spacing"], best_rows["x_count"],
+                                    best_rows["y_count"], tol,
+                                    best_rows["scan_seconds"], speed,
+                                    (nx if along_y else ny) * (row_len + 40.)
+                                    / speed + 2.))
+        else:
+            lines.append("KRAP: no thinner row spacing stays within %.3f mm"
+                         % tol)
+        if best_both:
+            lines.append("  point-by-point probes: about %.1f mm apart"
+                         " (PROBE_COUNT=%d,%d, %d points)" % (
+                             best_both["spacing"], best_both["x_count"],
+                             best_both["y_count"], best_both["points"]))
+        lines.append("  measured against the dense mesh itself, so the"
+                     " probe's own noise (about 0.001 mm on Beacon) is part"
+                     " of every number; scan times are rough estimates")
+        files = self._write_test_files(
+            "krap_mesh_density",
+            {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "profile": name,
+             "dense": [nx, ny], "tolerance": tol, "layer_height": layer,
+             "results": rows_out}, rows_out,
+            ["sweep", "spacing", "x_count", "y_count", "points", "rows",
+             "scan_seconds", "rms", "p99", "max", "pct_layer", "within"])
+        if files:
+            lines.append("  details: %s in %s" % (" and ".join(files),
+                                                 self._where()))
+        self.scan_tests["density"] = {
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"), "profile": name,
+            "layer_height": layer, "tolerance": tol, "rows": rows_out,
+            "best_rows": best_rows, "best_both": best_both}
         gcmd.respond_info("\n".join(lines))
 
     cmd_KRAP_EXPORT_help = ("Write the red zones as slicer collision volumes"
