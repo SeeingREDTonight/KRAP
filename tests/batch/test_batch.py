@@ -108,6 +108,37 @@ CASES = [
     ("disabled_zone", "cases/post.cfg",
      ["G28", "G1 Y100 F6000", "G1 X100 F6000",
       "KRAP_SET ENABLE=0 ZONE=post", "G28 Y"], "pass"),
+    # Move mode (homing_clearance: move, homing_clearance_axes: y). With
+    # base_corexy.cfg X ends its home at 0 on every tree; with
+    # use_sensorless_homing (Kalico only) it ends at 60.
+    ("move_rehome", "cases/move_post.cfg",
+     ["G28", "G1 Y100 F6000", "G1 X100 F6000", "G28 Y",
+      "KRAP_TEST_ASSERT_POS X=60"],
+     ("pass", "KRAP: X 100.00 -> 60.00 before homing Y")),
+    ("move_blocked_straight", "cases/move_island.cfg",
+     ["G28", "G1 Y100 F6000", "G1 X100 F6000", "G1 Y190 F6000", "G28 Y"],
+     ("fail", "KRAP: moving X to 60.00 at Y190.00 would cross red zone"
+      " 'island'")),
+    # a plain G28 Z homes Z where X and Y are, so Y stays unknown
+    ("move_a_unknown", "cases/move_post.cfg",
+     ["G28 X", "G28 Z", "G1 X100 F6000", "G28 Y"],
+     ("fail", "Y is not homed, so moving X could cross red zone 'post'")),
+    ("move_z_unknown", "cases/move_post.cfg",
+     ["G28 X Y", "G1 Y100 F6000", "G1 X100 F6000", "G28 Y"],
+     ("fail", "Z is not homed, so X can't be moved clear of red zone"
+      " 'post'")),
+    ("move_cold_blocked", "cases/move_low.cfg", ["G28"],
+     ("fail", "X ends its home at X0.00, inside red zone 'low' (X-..20.00)")),
+    ("move_margin_post_home", "cases/move_margin.cfg",
+     ["G28", "G1 Y100 F6000", "G1 X100 F6000", "G28 Y"],
+     ("pass", "KRAP: X 100.00 -> 59.00 before homing Y")),
+    ("move_margin_sensorless", "cases/move_margin_sensorless.cfg", ["G28"],
+     {"mainline": "skip",
+      "kalico": ("fail", "X ends its home at X60.00, and homing Y from"
+                 " there would cross red zone 'post'")}),
+    ("move_sensorless_cold_on_face", "cases/move_sensorless.cfg",
+     ["G28", "KRAP_TEST_ASSERT_POS X=60"],
+     {"mainline": "skip", "kalico": "pass"}),
 ]
 
 

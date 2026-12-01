@@ -273,3 +273,164 @@ def test_flag_cleared_after_g28_even_on_error():
     with pytest.raises(p.command_error):
         p.lookup_object("gcode").run_script_from_command("G28 Y")
     assert k._xy_home_axis is None
+
+# ---- move mode ---------------------------------------------------------------
+MOVE_INI = fakes.BASE_INI.replace("[krap]", "[krap]\nhoming_clearance: move\nhoming_clearance_axes: y")
+
+def test_post_home_prediction():                                   # amendment: sensorless only
+    k, _ = fakes.make_krap(fakes.BASE_INI)
+    assert k._predict_post_home(fakes.FakeRail("x", 0., 0., 250., 60., False)) == 0.0
+    assert k._predict_post_home(fakes.FakeRail("x", 0., 0., 250., 60., False, kalico=True)) == 0.0
+    assert k._predict_post_home(SensorlessRail("x", 0., 0., 250., 60., False, kalico=True)) == 60.0
+    assert k._predict_post_home(SensorlessRail("x", 0., 0., 250., 0., False, kalico=True)) == 0.0
+    assert k._predict_post_home(SensorlessRail("y", 250., 0., 250., 10., True, kalico=True)) == 240.0
+
+def test_clearance_target_is_the_homing_side_face():
+    k, _ = fakes.make_krap(fakes.BASE_INI)
+    rails = fakes.default_rails()
+    assert k._clearance_target(0, rails[0], POST) == 60.0          # X homes to its low end
+    assert k._clearance_target(1, rails[1], box("b", y=(90, 110))) == 110.0   # Y to its high end
+
+def test_move_mode_lifts_moves_x_to_the_face_then_homes():
+    k, p, th, base = g28_krap([POST], (100, 100, 0), ini=MOVE_INI)
+    p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert th.moves[:2] == [("move", (100.0, 100.0, 10.0)), ("move", (60.0, 100.0, 10.0))]
+    assert len(base.calls) == 1
+    assert "KRAP: X 100.00 -> 60.00 before homing Y (red zone 'post')" in p.lookup_object("gcode").info
+
+def test_move_target_is_the_homing_side_face_not_the_nearest():
+    k, p, th, base = g28_krap([POST], (140, 100, 10), ini=MOVE_INI)
+    p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert th.position[0] == 60.0
+
+def test_face_target_passes_recheck():                             # Review Focus 3
+    k, p, th, base = g28_krap([POST], (61, 100, 10), ini=MOVE_INI)
+    p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert th.position[0] == 60.0 and len(base.calls) == 1
+
+def test_move_refused_when_straight_move_crosses_a_zone():         # D2
+    island = box("island", x=(70, 90), y=(180, 195))
+    k, p, th, base = g28_krap([POST, island], (100, 190, 10), ini=MOVE_INI)
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert str(e.value).startswith("KRAP: moving X to 60.00 at Y190.00 would cross red zone 'island'")
+    assert th.moves == []
+
+def test_move_refused_when_a_unknown():
+    k, p, th, base = g28_krap([POST], (100, 100, 10), homed="xz", ini=MOVE_INI)
+    with pytest.raises(p.command_error, match="Y is not homed, so moving X could cross red zone 'post'"):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert th.moves == [] and base.calls == []
+
+def test_move_refused_when_z_not_homed():
+    k, p, th, base = g28_krap([POST], (100, 100, 10), homed="xy", ini=MOVE_INI)
+    with pytest.raises(p.command_error, match="Z is not homed, so X can't be moved clear"):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert th.moves == [] and base.calls == []
+
+def test_move_mode_b_unknown_refused():
+    k, p, th, base = g28_krap([POST], (100, 100, 10), homed="", ini=MOVE_INI)
+    with pytest.raises(p.command_error, match="home X first"):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+
+def test_move_mode_b_unknown_passes_with_the_zone_off():           # Review Focus 2
+    k, p, th, base = g28_krap([POST], (100, 100, 10), homed="", ini=MOVE_INI)
+    p.lookup_object("gcode").run_script_from_command("KRAP_SET ENABLE=0 ZONE=post")
+    p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert len(base.calls) == 1
+
+def test_cold_g28_open_face_zone_gives_post_home_inside():          # chat P3
+    low = box("low", x=(None, 20), y=(200, None))
+    k, p, th, base = g28_krap([low], (0, 0, 0), homed="", ini=MOVE_INI)  # mainline-style rail: ends at 0
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28")
+    assert str(e.value).startswith("KRAP: X ends its home at X0.00, inside red zone 'low' (X-..20.00)")
+    assert "inf" not in str(e.value)
+    assert th.moves == [] and base.calls == []
+
+def test_cold_g28_finite_face_gives_cold_blocked():                # chat P3
+    mid = box("mid", x=(40, 150), y=(200, None))
+    k, p, th, base = g28_krap([mid], (0, 0, 0), homed="", ini=MOVE_INI, kalico_rails=True)  # ends at 60
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28")
+    assert "X ends its home at X60.00, and homing Y from there would cross red zone 'mid'" in str(e.value)
+    assert "home X, move it to 40.00, then home Y" in str(e.value)
+    assert "inf" not in str(e.value)
+    assert th.moves == [] and base.calls == []
+
+def test_second_zone_at_target_refuses_before_any_move():          # chat P5
+    side = box("side", x=(50, 65), y=(150, 230))
+    k, p, th, base = g28_krap([POST, side], (100, 100, 0), ini=MOVE_INI)
+    with pytest.raises(p.command_error, match="homing Y at X60.00 would cross red zone 'side'"):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert th.moves == [] and base.calls == []
+
+def test_margin_puts_post_home_inside_zone():                      # Review Focus 5, chat R6
+    ini = MOVE_INI.replace("[krap]", "[krap]\nmargin: 1")
+    k, p, th, base = g28_krap([POST], (100, 100, 10), ini=ini, kalico_rails=True)  # X ends at 60
+    with pytest.raises(p.command_error, match="X ends its home at X60.00, inside red zone 'post'"):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert th.moves == [] and base.calls == []
+
+def test_x_home_in_move_mode_with_axes_y_keeps_refuse_rules():
+    band = box("band", x=(None, 30), y=(90, 110))
+    k, p, th, base = g28_krap([band], (100, 100, 10), ini=MOVE_INI)
+    with pytest.raises(p.command_error, match="homing X at Y100.00 would cross red zone 'band'"):
+        p.lookup_object("gcode").run_script_from_command("G28 X")
+
+def test_hop_clamped_to_z_travel():
+    ini = MOVE_INI.replace("[krap]", "[krap]\nhoming_z_hop: 500")
+    k, p, th, base = g28_krap([POST], (100, 100, 0), ini=ini)
+    p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert th.moves[0] == ("move", (100.0, 100.0, 200.0))
+
+def test_face_beyond_travel_refuses():                             # step 2
+    low = box("low", x=(None, 20), y=(200, None))
+    k, p, th, base = g28_krap([low], (10, 100, 10), ini=MOVE_INI, kalico_rails=True)  # X ends at 60
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert str(e.value).startswith("KRAP: homing Y at X10.00 would cross red zone 'low' (X-..20.00)")
+    assert "inf" not in str(e.value) and th.moves == []
+
+def test_recheck_after_the_move_refuses(monkeypatch):              # step 8
+    k, p, th, base = g28_krap([POST], (100, 100, 10), ini=MOVE_INI)
+    monkeypatch.setattr(th, "manual_move", lambda coord, speed: None)   # the move doesn't land
+    with pytest.raises(p.command_error, match="homing Y at X100.00 would cross red zone 'post'"):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert base.calls == []
+
+def test_move_blocked_at_the_lifted_z():                           # Ruling 11, step 4
+    w = box("W", x=(70, 90), y=(90, 110), z=(5, None))             # clear at Z2, hit at the hop Z10
+    k, p, th, base = g28_krap([POST, w], (100, 100, 2), ini=MOVE_INI)
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert str(e.value).startswith("KRAP: moving X to 60.00 at Y100.00 would cross red zone 'W'")
+    assert th.moves == [] and base.calls == []
+
+def test_sweep_at_target_judged_at_the_lifted_z():                 # Ruling 11, step 6 (chat P5)
+    w2 = box("W2", x=(55, 65), y=(150, 230), z=(5, None))
+    k, p, th, base = g28_krap([POST, w2], (100, 100, 2), ini=MOVE_INI)
+    with pytest.raises(p.command_error, match="homing Y at X60.00 would cross red zone 'W2'"):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert th.moves == [] and base.calls == []
+
+def test_lift_into_a_zone_is_move_blocked():                       # Ruling 11, the lift segment
+    shelf = box("shelf", x=(90, 110), y=(90, 110), z=(5, 8))       # above the nozzle, below the hop
+    k, p, th, base = g28_krap([POST, shelf], (100, 100, 2), ini=MOVE_INI)
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert str(e.value).startswith("KRAP: moving X to 60.00 at Y100.00 would cross red zone 'shelf'")
+    assert th.moves == [] and base.calls == []
+
+def test_no_lift_segment_when_already_at_the_hop():
+    # inside the post at the hop height: the move along X only leaves it
+    k, p, th, base = g28_krap([POST], (100, 210, 10), ini=MOVE_INI)
+    p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert th.moves == [("move", (60.0, 210.0, 10.0))] and len(base.calls) == 1
+
+def test_move_mode_fault_fails_closed(monkeypatch):
+    k, p, th, base = g28_krap([POST], (100, 100, 0), ini=MOVE_INI)
+    monkeypatch.setattr(k, "_clearance_target", lambda *a: (_ for _ in ()).throw(ValueError("boom")))
+    with pytest.raises(p.command_error, match=r"the homing check failed \(boom\)"):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert th.moves == [] and base.calls == []
