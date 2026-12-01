@@ -400,6 +400,42 @@ Whichever mode is used, the result is a normal Klipper mesh profile that Mainsai
 
 Beacon users keep Beacon's features: multiple passes (`mesh_runs`), averaging, zero reference and so on. KRAP only changes where the probe goes.
 
+### Finding your fastest accurate scan speed
+
+`KRAP_SCAN_SPEED_TEST` works out how fast your scanning probe (Beacon, or a `rapid_scan` probe) can scan before the mesh gets less accurate:
+
+1. It scans a test area in the middle of the bed twice, slowly (`REF_SPEED`, 20 mm/s). The area is up to 200 × 120 mm, always inside the zone-safe mesh area, and includes your `zero_reference_position`. The difference between the two slow scans is your probe's own noise.
+2. It scans the same area at rising speeds (50 mm/s up to your `max_velocity`) and compares each scan with the average of the two slow ones.
+3. Before judging, it removes drift: an overall height offset and any tilt across the area. Over the minutes the test takes, temperatures change and the toolhead, gantry and bed move a little. That shows up as offset and tilt and has nothing to do with speed.
+4. A speed passes if what's left is under `TOLERANCE` (0.010 mm RMS, or twice the probe's noise if that's bigger), both overall and at the row ends where the toolhead turns round, with no point off by more than `MAX_DEVIATION` (0.025 mm).
+5. It recommends the fastest speed where every speed up to it passed, for `speed:` in `[bed_mesh]`.
+
+The defaults are set for printing. A good first layer has a margin of roughly ±0.02 mm, so a scan that's a few microns off makes no visible difference. A good scanning probe often passes at every speed, and then the speed comes down to how long you want meshes to take and how hard you're happy for the toolhead to turn round at the row ends. Lower `TOLERANCE` and `MAX_DEVIATION` if you want to see where the probe's own limit is.
+
+Home first and let things settle (bed at temperature for a few minutes, nozzle either cold or held at a steady temperature) so there's less drift. The test takes a few minutes, mostly the slow scans. Your loaded mesh is restored afterwards.
+
+**Results.** The console gets one line per speed: pass or FAIL, then the average and maximum height difference from the slow scans (in mm, drift removed), with the maximum also shown as a percentage of a 0.2 mm layer to put it in scale (`LAYER_HEIGHT=` changes the layer it compares against; it doesn't affect pass or fail). Then you get the recommendation, and a note if the surface drifted noticeably during the test. The details go to two files in your config folder:
+
+- `krap_scan_speed.csv`, one row per scan, ready for a spreadsheet: pass/fail, average, max, RMS overall, at the row ends and in the middle, offset, tilt X/Y, scan lag, scan time, the probe's sample counts, and bed, nozzle and Beacon coil temperatures at the start and end.
+- `krap_scan_speed.json`, the same plus every scan's full height matrix.
+
+What the extra columns mean:
+
+- **offset**: the whole surface moved up or down. Normal sensor drift.
+- **tilt X / Y**: the difference slopes across the area, usually from things warming up or cooling down. If the drift check (below) shows a similar tilt, it's drift, not speed.
+- **row ends / middle**: error where the toolhead turns round at the end of each row versus along the straight part. Row ends usually get worse first as speed rises.
+- **scan lag**: the readings land a little after the point they were taken at, so alternate rows (scanned in opposite directions) shift opposite ways. A lag that grows steadily with speed is a real speed limit. If it jumps around, it's noise.
+
+Unless you add `DRIFT_CHECK=0`, the test finishes with one more slow scan, `krap_speed_ref_end`. Comparing it with the first slow scans shows how much things moved during the test, with no speed involved.
+
+**Chart on the KRAP page.** After a test, a *Scan speed test* card appears on the KRAP page (until the next restart). It plots average, max, row-end and middle error against speed, with the pass limits and the recommended speed marked. Hover a speed to see its numbers, or click it to open its heightmap difference in the compare view.
+
+Every scan is kept for the session as its own mesh profile: `krap_speed_ref_a` and `krap_speed_ref_b` (the slow scans), then `krap_speed_0050`, `krap_speed_0075` and so on. A new test replaces them. They'd be written into `printer.cfg` by `SAVE_CONFIG`, so remove them first with `KRAP_SCAN_SPEED_TEST CLEAR=1`.
+
+**Comparing meshes on the KRAP page.** On the heightmap card, tick *compare two meshes* and pick two profiles, for example `krap_speed_0500` minus `krap_speed_ref_a`. The map then shows the difference (red higher, blue lower, on a scale centred on zero) with RMS, worst point, offset removed, tilt, scan lag and RMS without tilt. It works with any two saved meshes, not just speed test ones.
+
+Options: `SPEEDS=100,200,400` to choose speeds, `REF_SPEED=`, `TOLERANCE=`, `MAX_DEVIATION=`, `WIDTH=`/`HEIGHT=` for the test area, and `ROWS=`. Speeds the toolhead can't reach within each row, because of your acceleration, are flagged, since they weren't really tested at full speed.
+
 ---
 
 ## QGL
@@ -546,6 +582,7 @@ The page only uses Moonraker's normal printer API. If it says Moonraker refused 
 | `KRAP_QGL_LOG [COUNT=n]` | recent QGL runs and the Z motor slack check |
 | `KRAP_PARKING` | park at the start of the planned purge (KAMP: `SMART_PARK`) |
 | `PURGE_KRAP [SHAPE=] [SIDE=] [DIRECTION=] [LOCATION=x,y] [PRINT_TIME=] [PREVIEW=1]` | adaptive purge next to the print (KAMP: `LINE_PURGE`) |
+| `KRAP_SCAN_SPEED_TEST [SPEEDS=] [REF_SPEED=] [TOLERANCE=] [MAX_DEVIATION=] [DRIFT_CHECK=] [LAYER_HEIGHT=]` | find the fastest scan speed that still matches a slow scan; keeps each scan as a `krap_speed_*` mesh (`CLEAR=1` removes them); writes details to `krap_scan_speed.csv` and `.json`, and a chart on the KRAP page |
 | `KRAP_CENTER [TARGET=bed\|travel]` | move the toolhead to the Z homing spot (bed centre) or the centre of travel, around the zones |
 | `KRAP_EXPORT` | write the zones as OrcaSlicer collision volumes, a slicer bed shape and bed model, and CAD keep-out files into the config folder |
 

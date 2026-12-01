@@ -64,10 +64,15 @@ button.primary{background:var(--brand);border-color:var(--violet);color:var(--gh
 .muted{color:var(--ash);font-size:12px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 #hm{width:100%;display:block;background:var(--abyss);border-radius:8px;touch-action:none}
+#hmPick select{background:var(--abyss);color:var(--ghost);border:1px solid var(--edge,#3d2b63);border-radius:6px;padding:3px 6px;font-family:var(--mono);font-size:12px}
 #hmReadout{font-family:var(--mono);font-size:12px;color:var(--mist);min-height:18px;margin-top:8px}
 .hmstats{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px;color:var(--mist);margin-bottom:8px}
 .hmstats b{font-family:var(--mono);font-weight:500;color:var(--ghost)}
 .legend{display:flex;align-items:center;gap:8px;margin-top:8px;font-family:var(--mono);font-size:11.5px;color:var(--ash)}
+#spChart{width:100%;height:auto;display:block;background:var(--abyss);border-radius:8px}
+#spLegend{display:flex;flex-wrap:wrap;gap:4px 14px;margin-top:8px;font-size:12px;color:var(--mist)}
+#spLegend i{display:inline-block;width:14px;height:3px;border-radius:2px;vertical-align:middle;margin-right:5px}
+#spReadout{font-family:var(--mono);font-size:12px;color:var(--mist);min-height:18px;margin-top:6px}
 .legend .bar{flex:1;height:8px;border-radius:4px;background:linear-gradient(90deg,#4dd4ff,#7b52c1,#e5374f)}
 </style>
 </head>
@@ -98,6 +103,19 @@ button.primary{background:var(--brand);border-color:var(--violet);color:var(--gh
     <div class="legend"><span id="hmLo">—</span><span class="bar"></span><span id="hmHi">—</span></div>
     <div id="hmReadout">Hover the heightmap for values.</div>
     <div class="layers"><label><input type="checkbox" id="hmShowFilled"> show slope-filled points (hatched)</label></div>
+    <div class="layers" style="margin-top:6px">
+      <label><input type="checkbox" id="hmCompare"> compare two meshes</label>
+      <span id="hmPick" style="display:none;gap:8px;align-items:center;flex-wrap:wrap">
+        <select id="hmA"></select> <span class="muted">minus</span> <select id="hmB"></select>
+      </span>
+    </div>
+  </section>
+  <section class="card" id="spCard" style="display:none">
+    <h2>Scan speed test <span class="muted" style="text-transform:none;letter-spacing:0" id="spWhen"></span></h2>
+    <div class="hmstats" id="spStats"></div>
+    <svg id="spChart" xmlns="http://www.w3.org/2000/svg"></svg>
+    <div id="spLegend"></div>
+    <div id="spReadout">Hover a speed for its numbers · click it to compare its heightmap with the slow scan.</div>
   </section>
   </div>
   <div class="stack">
@@ -201,6 +219,7 @@ async function tick() {
     showMsg(S.error ? "KRAP plan error: " + S.error : "");
     render();
     renderHeightmap();
+    renderSpeed();
   } catch (e) { showMsg(e.message); }
 }
 
@@ -461,13 +480,224 @@ function hmColor(t) {          // cyan -> violet -> red
   const a = stops[s], b = stops[s + 1];
   return `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * u)).join(",")})`;
 }
+// ---- compare: A - B of two saved profiles
+let CMP = {on: false, a: null, b: null, profiles: null, at: 0};
+try { Object.assign(CMP, JSON.parse(localStorage.getItem("krap.cmp") || "{}"), {profiles: null, at: 0}); } catch (e) {}
+function saveCmp() { try { localStorage.setItem("krap.cmp", JSON.stringify({on: CMP.on, a: CMP.a, b: CMP.b})); } catch (e) {} }
+async function loadProfiles(force) {
+  if (!CMP.on) return;
+  if (!force && CMP.profiles && Date.now() - CMP.at < 5000) return;
+  try {
+    const res = await fetch("/printer/objects/query?bed_mesh=profiles", {cache: "no-store"});
+    CMP.profiles = (await res.json()).result.status.bed_mesh.profiles || {};
+    CMP.at = Date.now();
+    const names = Object.keys(CMP.profiles).sort();
+    for (const [sel, key, def] of [["hmA", "a", names.find(n => n.startsWith("krap_speed_0")) || names[0]],
+                                   ["hmB", "b", names.find(n => n === "krap_speed_ref_a") || names[1] || names[0]]]) {
+      if (!CMP[key] || !CMP.profiles[CMP[key]]) CMP[key] = def || null;
+      const el = $(sel), want = names.map(n => `<option${n === CMP[key] ? " selected" : ""}>${esc(n)}</option>`).join("");
+      if (el.innerHTML !== want) el.innerHTML = want;
+    }
+    hmKey = ""; renderHeightmap();
+  } catch (e) {}
+}
+$("hmCompare").checked = CMP.on;
+$("hmPick").style.display = CMP.on ? "inline-flex" : "none";
+$("hmCompare").addEventListener("change", e => {
+  CMP.on = e.target.checked; saveCmp();
+  $("hmPick").style.display = CMP.on ? "inline-flex" : "none";
+  hmKey = ""; if (CMP.on) loadProfiles(true); else renderHeightmap();
+});
+for (const [sel, key] of [["hmA", "a"], ["hmB", "b"]])
+  $(sel).addEventListener("change", e => { CMP[key] = e.target.value; saveCmp(); hmKey = ""; renderHeightmap(); });
+function profParams(p) {
+  const mp = p.mesh_params || {};
+  return [mp.min_x, mp.min_y, mp.max_x, mp.max_y];
+}
+function diffSource() {
+  // returns {profile_name, probed_matrix, mesh_min, mesh_max, diff, stats} or {error}
+  const P = CMP.profiles;
+  if (!P) return {error: "loading profiles…"};
+  const A = P[CMP.a], B = P[CMP.b];
+  if (!A || !B) return {error: "pick two profiles"};
+  const a = A.points, b = B.points;
+  const pa = profParams(A), pb = profParams(B);
+  if (!a || !b || a.length !== b.length || a[0].length !== b[0].length || pa.some((v, i) => Math.abs(v - pb[i]) > 0.01))
+    return {error: "those two meshes cover different areas or grids, so they can't be compared point by point"};
+  const ny = a.length, nx = a[0].length;
+  const [x0, y0, x1, y1] = pa;
+  const dx = (x1 - x0) / (nx - 1), dy = (y1 - y0) / (ny - 1);
+  let d = a.map((r, j) => r.map((v, i) => v - b[j][i]));
+  // plane fit d = c + gx*x + gy*y (least squares), for offset and tilt
+  let S0 = 0, Sx = 0, Sy = 0, Sxx = 0, Syy = 0, Sxy = 0, Sz = 0, Sxz = 0, Syz = 0;
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const x = i * dx - (x1 - x0) / 2, y = j * dy - (y1 - y0) / 2, z = d[j][i];
+    S0++; Sx += x; Sy += y; Sxx += x * x; Syy += y * y; Sxy += x * y; Sz += z; Sxz += x * z; Syz += y * z;
+  }
+  const off = Sz / S0;
+  const det = Sxx * Syy - Sxy * Sxy;
+  const gx = det ? (Sxz * Syy - Syz * Sxy) / det : 0, gy = det ? (Syz * Sxx - Sxz * Sxy) / det : 0;
+  d = d.map(r => r.map(v => v - off));        // offset removed (that's drift, not the scan)
+  let ss = 0, worst = 0, ssFlat = 0, even = 0, ne = 0, odd = 0, no = 0;
+  for (let j = 0; j < ny; j++) {
+    let rm = 0;
+    for (let i = 0; i < nx; i++) {
+      const v = d[j][i];
+      ss += v * v; worst = Math.max(worst, Math.abs(v));
+      const flat = v - (gx * (i * dx - (x1 - x0) / 2) + gy * (j * dy - (y1 - y0) / 2));
+      ssFlat += flat * flat; rm += flat;
+    }
+    rm /= nx;
+    if (j % 2) { odd += rm; no++; } else { even += rm; ne++; }
+  }
+  const n = nx * ny;
+  // scan lag: a reading delay along X shifts alternate rows opposite ways,
+  // so the leftover follows +/- the slope of B, row by row
+  let num = 0, den = 0;
+  for (let j = 0; j < ny; j++) {
+    const sgn = j % 2 ? -1 : 1;
+    for (let i = 1; i < nx - 1; i++) {
+      const g = (b[j][i + 1] - b[j][i - 1]) / (2 * dx);
+      const flat = d[j][i] - (gx * (i * dx - (x1 - x0) / 2) + gy * (j * dy - (y1 - y0) / 2));
+      num += flat * sgn * g; den += g * g;
+    }
+  }
+  return {profile_name: CMP.a + " − " + CMP.b, probed_matrix: d, mesh_min: [x0, y0], mesh_max: [x1, y1], diff: true,
+          stats: {rms: Math.sqrt(ss / n), worst, off, tiltx: gx * (x1 - x0), tilty: gy * (y1 - y0),
+                  flat: Math.sqrt(ssFlat / n), lag: den > 1e-12 ? num / den : null}};
+}
+// ---- scan speed test chart (only after a test since the last restart)
+const SP_SERIES = [
+  {k: "max",    label: "Max (worst point)", color: "#e5374f"},
+  {k: "ends",   label: "Row ends (RMS)",    color: "#ffd166"},
+  {k: "middle", label: "Middle (RMS)",      color: "#a07ee0"},
+  {k: "avg",    label: "Average",           color: "#4dd4ff"},
+];
+let spKey = "", spGeo = null;
+function renderSpeed() {
+  const T = S && S.speed_test;
+  $("spCard").style.display = T ? "" : "none";
+  if (!T) { spKey = ""; return; }
+  const W = $("spChart").clientWidth || 600;
+  const key = T.time + "|" + W;
+  if (key === spKey) return;
+  spKey = key;
+  const um = v => v === null || v === undefined ? "—" : (v * 1000).toFixed(1) + " µm";
+  $("spWhen").textContent = "(" + T.time + ", " + T.backend + ", drift removed)";
+  const d = T.drift;
+  $("spStats").innerHTML =
+    `<span>recommended <b>${T.recommended ? T.recommended + " mm/s" : "none passed"}</b></span>` +
+    `<span>pass under <b>${um(T.limit)}</b> RMS · <b>${um(T.max_deviation)}</b> max</span>` +
+    `<span>probe noise <b>${um(T.probe_noise)}</b></span>` +
+    (() => { const L = T.layer_height || 0.2, r = (T.scans || []).find(x => x.speed === T.recommended);
+             return r && r.max != null ? `<span>worst point at ${T.recommended} mm/s <b>${(100 * r.max / L).toFixed(1)}%</b> of a ${L} mm layer</span>` : ""; })() +
+    (d ? `<span>drift over the test <b>${um(Math.max(Math.abs(d.offset), Math.abs(d.tilt_x), Math.abs(d.tilt_y)))}</b></span>` : "");
+  const sc = T.scans || [];
+  const H = Math.round(Math.min(340, Math.max(220, W * 0.42)));
+  const L = 46, R = 12, Tp = 12, B = 34;
+  const vals = sc.flatMap(r => SP_SERIES.map(s => r[s.k])).filter(v => v !== null && v !== undefined);
+  const top = Math.max(T.max_deviation, ...vals) * 1.1 * 1000;
+  const n = sc.length, xs = i => L + (n > 1 ? i * (W - L - R) / (n - 1) : (W - L - R) / 2);
+  const ys = v => Tp + (H - Tp - B) * (1 - (v * 1000) / top);
+  let g = "";
+  // grid
+  const step = top > 40 ? 10 : top > 16 ? 5 : top > 8 ? 2 : 1;
+  for (let v = 0; v <= top; v += step) {
+    const y = ys(v / 1000);
+    g += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="#2a1d42"/>` +
+         `<text x="${L - 6}" y="${y + 4}" fill="#8b8099" font-size="11" text-anchor="end" font-family="JetBrains Mono,monospace">${v}</text>`;
+  }
+  g += `<text x="12" y="${Tp + (H - Tp - B) / 2}" fill="#8b8099" font-size="11" transform="rotate(-90 12 ${Tp + (H - Tp - B) / 2})" text-anchor="middle">µm</text>`;
+  // pass thresholds
+  for (const [v, lab] of [[T.limit, "pass RMS"], [T.max_deviation, "pass max"]]) {
+    const y = ys(v);
+    g += `<line x1="${L}" x2="${W - R}" y1="${y}" y2="${y}" stroke="#5fe3a1" stroke-dasharray="5 4" opacity=".7"/>` +
+         `<text x="${W - R - 4}" y="${y - 4}" fill="#5fe3a1" font-size="10.5" text-anchor="end" opacity=".85">${lab}</text>`;
+  }
+  // recommended speed
+  const ri = sc.findIndex(r => r.speed === T.recommended);
+  if (ri >= 0)
+    g += `<line x1="${xs(ri)}" x2="${xs(ri)}" y1="${Tp}" y2="${H - B}" stroke="#5fe3a1" opacity=".35" stroke-width="8"/>`;
+  // x labels, pass/fail
+  const every = n > 1 && (W - L - R) / (n - 1) < 34 ? 2 : 1;
+  sc.forEach((r, i) => {
+    if (i % every && i !== n - 1) return;
+    g += `<text x="${xs(i)}" y="${H - B + 15}" fill="${r.pass ? "#c8b4f0" : "#e5374f"}" font-size="11" text-anchor="middle" font-family="JetBrains Mono,monospace">${Math.round(r.speed)}</text>`;
+  });
+  g += `<text x="${(L + W - R) / 2}" y="${H - 4}" fill="#8b8099" font-size="11" text-anchor="middle">mm/s (red = fail)</text>`;
+  // series
+  for (const s of SP_SERIES) {
+    let path = "", pen = false;
+    sc.forEach((r, i) => {
+      const v = r[s.k];
+      if (v === null || v === undefined) { pen = false; return; }
+      path += (pen ? "L" : "M") + xs(i).toFixed(1) + "," + ys(v).toFixed(1); pen = true;
+    });
+    g += `<path d="${path}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round"/>`;
+    sc.forEach((r, i) => { if (r[s.k] !== null && r[s.k] !== undefined)
+      g += `<circle cx="${xs(i)}" cy="${ys(r[s.k])}" r="3" fill="${s.color}"/>`; });
+  }
+  g += `<line id="spCursor" x1="0" x2="0" y1="${Tp}" y2="${H - B}" stroke="#e8deff" opacity="0"/>`;
+  const svg = $("spChart");
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.innerHTML = g;
+  spGeo = {xs, n, sc, L, R, W, layer: T.layer_height || 0.2};
+  $("spLegend").innerHTML = SP_SERIES.map(s => `<span><i style="background:${s.color}"></i>${s.label}</span>`).join("") +
+    `<span><i style="background:#5fe3a1;opacity:.6"></i>pass limits · recommended</span>`;
+}
+function spIndex(ev) {
+  if (!spGeo || !spGeo.n) return -1;
+  const svg = $("spChart"), pt = svg.createSVGPoint();
+  pt.x = ev.clientX; pt.y = ev.clientY;
+  const x = pt.matrixTransform(svg.getScreenCTM().inverse()).x;
+  let best = 0;
+  for (let i = 1; i < spGeo.n; i++) if (Math.abs(spGeo.xs(i) - x) < Math.abs(spGeo.xs(best) - x)) best = i;
+  return best;
+}
+$("spChart").addEventListener("pointermove", ev => {
+  const i = spIndex(ev); if (i < 0) return;
+  const r = spGeo.sc[i], c = $("spCursor");
+  if (c) { c.setAttribute("x1", spGeo.xs(i)); c.setAttribute("x2", spGeo.xs(i)); c.setAttribute("opacity", ".5"); }
+  const um = v => v === null || v === undefined ? "—" : (v * 1000).toFixed(1);
+  $("spReadout").innerHTML = `${Math.round(r.speed)} mm/s · <span style="color:${r.pass ? "var(--green)" : "var(--red)"}">${r.pass ? "pass" : "FAIL"}</span>` +
+    ` · avg ${um(r.avg)} · max ${um(r.max)} · row ends ${um(r.ends)} · middle ${um(r.middle)} µm` +
+    (r.max != null ? ` · max = ${(100 * r.max / (spGeo.layer || 0.2)).toFixed(1)}% of a ${spGeo.layer || 0.2} mm layer` : "") +
+    (r.seconds ? ` · ${r.seconds.toFixed(0)} s` : "");
+});
+$("spChart").addEventListener("pointerleave", () => {
+  const c = $("spCursor"); if (c) c.setAttribute("opacity", "0");
+  $("spReadout").textContent = "Hover a speed for its numbers · click it to compare its heightmap with the slow scan.";
+});
+$("spChart").addEventListener("click", ev => {
+  const i = spIndex(ev); if (i < 0) return;
+  CMP.on = true; CMP.a = "krap_speed_" + String(Math.round(spGeo.sc[i].speed)).padStart(4, "0"); CMP.b = "krap_speed_ref_a";
+  saveCmp(); $("hmCompare").checked = true; $("hmPick").style.display = "inline-flex";
+  hmKey = ""; loadProfiles(true);
+  $("hm").scrollIntoView({behavior: "smooth", block: "center"});
+});
+function hmDiverge(t) {        // -1 .. 1: blue, dark, red
+  t = Math.max(-1, Math.min(1, t));
+  const a = [44, 0, 0], neg = [77, 160, 255], pos = [229, 55, 79], c = t < 0 ? neg : pos, u = Math.abs(t);
+  return `rgb(${a.map((v, i) => Math.round(30 + (c[i] - 30) * u)).join(",")})`;
+}
 function renderHeightmap() {
-  const m = BM && BM.probed_matrix;
-  const ok = m && m.length > 1 && m[0] && m[0].length > 1 && BM.mesh_min && BM.mesh_max;
+  let SRC = BM;
+  if (CMP.on) {
+    loadProfiles(false);
+    SRC = diffSource();
+    if (SRC.error) {
+      HM = null; const cv0 = $("hm"); cv0.height = 0; cv0.style.height = "0";
+      $("hmStats").innerHTML = `<span class="muted">${esc(SRC.error)}</span>`;
+      $("hmLo").textContent = $("hmHi").textContent = "—"; hmKey = "";
+      return;
+    }
+  }
+  const m = SRC && SRC.probed_matrix;
+  const ok = m && m.length > 1 && m[0] && m[0].length > 1 && SRC.mesh_min && SRC.mesh_max;
   const cv = $("hm");
   const w = Math.max(cv.parentElement.clientWidth - 32, 200);
-  const key = ok ? [BM.profile_name, BM.mesh_min, BM.mesh_max, m.length, m[0].length, m[0][0], m[m.length-1][m[0].length-1],
-                    JSON.stringify((S && S.mesh_masks || {})[BM.profile_name] || null), showFilled, w].join("|") : "none|" + w;
+  const key = ok ? [SRC.profile_name, SRC.mesh_min, SRC.mesh_max, m.length, m[0].length, m[0][0], m[m.length-1][m[0].length-1],
+                    SRC.diff ? "diff" : JSON.stringify((S && S.mesh_masks || {})[SRC.profile_name] || null), showFilled, w].join("|") : "none|" + w;
   if (key === hmKey) return;
   hmKey = key;
   if (!ok) {
@@ -478,10 +708,11 @@ function renderHeightmap() {
   }
   const ny = m.length, nx = m[0].length;
   let sum = 0; for (const r of m) for (const v of r) sum += v;
-  const mk = (S && S.mesh_masks || {})[BM.profile_name];
+  const mk = SRC.diff ? null : (S && S.mesh_masks || {})[SRC.profile_name];
   const filled = new Set();
   let maskNote = "";
-  if (mk && mk.nx === nx && mk.ny === ny && Math.abs(mk.sum - sum) < 1e-3)
+  if (SRC.diff) maskNote = "";
+  else if (mk && mk.nx === nx && mk.ny === ny && Math.abs(mk.sum - sum) < 1e-3)
     for (const [i, j] of mk.filled) filled.add(j * nx + i);
   else
     maskNote = mk ? "profile changed since KRAP filled it: showing every point"
@@ -493,7 +724,8 @@ function renderHeightmap() {
     if (filled.has(j * nx + i)) continue;
     lo = Math.min(lo, v); hi = Math.max(hi, v); n++; acc += v;
   }
-  const [x0, y0] = BM.mesh_min, [x1, y1] = BM.mesh_max;
+  const [x0, y0] = SRC.mesh_min, [x1, y1] = SRC.mesh_max;
+  if (SRC.diff) { const a = Math.max(Math.abs(lo), Math.abs(hi), 1e-4); lo = -a; hi = a; }
   const pad = 34;
   const scale = (w - 2 * pad) / (x1 - x0);
   const h = Math.min((y1 - y0) * scale + 2 * pad, window.innerHeight * 0.8);
@@ -516,7 +748,7 @@ function renderHeightmap() {
     const isF = filled.has(j * nx + i);
     const k = ((ny - 1 - j) * nx + i) * 4;     // row 0 = front = bottom
     if (isF && !showFilled) { id.data[k + 3] = 0; continue; }
-    const rgb = hmColor((m[j][i] - lo) / span).match(/\d+/g).map(Number);
+    const rgb = (SRC.diff ? hmDiverge(m[j][i] / hi) : hmColor((m[j][i] - lo) / span)).match(/\d+/g).map(Number);
     id.data[k] = rgb[0]; id.data[k + 1] = rgb[1]; id.data[k + 2] = rgb[2];
     id.data[k + 3] = isF ? 90 : 255;
   }
@@ -541,9 +773,22 @@ function renderHeightmap() {
   c.textAlign = "center"; c.fillText("FRONT", w / 2, Y(y0) + ch / 2 + 16);
   HM = {m, nx, ny, x0, y0, dx, dy, X, Y, sc, filled, ox, oy, y1};
   const mean = n ? acc / n : 0;
-  $("hmLo").textContent = f(lo, 3); $("hmHi").textContent = f(hi, 3);
+  $("hmLo").textContent = f(lo, SRC.diff ? 4 : 3); $("hmHi").textContent = f(hi, SRC.diff ? 4 : 3);
+  document.querySelector(".legend .bar").style.background = SRC.diff
+    ? "linear-gradient(90deg,#4da0ff,#1e1e1e,#e5374f)" : "linear-gradient(90deg,#4dd4ff,#7b52c1,#e5374f)";
+  if (SRC.diff) {
+    const t = SRC.stats, um = v => (v * 1000).toFixed(1) + " µm";
+    $("hmStats").innerHTML =
+      `<span><b>${esc(SRC.profile_name)}</b></span>` +
+      `<span>RMS <b>${um(t.rms)}</b> · worst <b>${um(t.worst)}</b></span>` +
+      `<span>offset removed ${um(t.off)}</span>` +
+      `<span>tilt X <b>${um(t.tiltx)}</b> · Y <b>${um(t.tilty)}</b> <span class="muted">(drift)</span></span>` +
+      `<span>scan lag <b>${t.lag === null ? "—" : (t.lag >= 0 ? "+" : "") + t.lag.toFixed(2) + " mm"}</b> <span class="muted">(reading delay along X)</span></span>` +
+      `<span>RMS without tilt ${um(t.flat)}</span>`;
+    return;
+  }
   $("hmStats").innerHTML =
-    `<span>profile <b>${esc(BM.profile_name || "—")}</b></span>` +
+    `<span>profile <b>${esc(SRC.profile_name || "—")}</b></span>` +
     `<span>range <b>${f(hi - lo, 4)} mm</b> over ${n} measured points</span>` +
     (filled.size ? `<span>Mainsail range ${f(ahi - alo, 4)} mm (includes ${filled.size} filled)</span>` : "") +
     `<span>mean <b>${f(mean, 4)}</b></span>` +
@@ -615,7 +860,7 @@ $("map").addEventListener("pointermove", ev => {
 });
 $("map").addEventListener("pointerleave", () => $("readout").textContent = "Hover the map for coordinates.");
 
-window.addEventListener("resize", () => { render(); renderHeightmap(); });
+window.addEventListener("resize", () => { render(); renderHeightmap(); spKey = ""; renderSpeed(); });
 renderLayers();
 tick();
 setInterval(tick, POLL_MS);

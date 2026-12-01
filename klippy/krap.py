@@ -22,6 +22,8 @@
 # This file may be distributed under the terms of the GNU GPLv3 license.
 import logging
 import math
+import re
+import time
 import os
 
 AXES = "xyz"
@@ -1125,6 +1127,7 @@ class KRAP:
         self.kin = None
         self.plan = {}
         self.last_mesh = None
+        self.speed_test = None      # last scan speed test, this session
         self.applied = {}
         self._apply_placeholders(config)
         self.mesh_cfg = self._read_mesh_config(config)
@@ -1135,7 +1138,8 @@ class KRAP:
         self.gcode = self.printer.lookup_object("gcode")
         for name in ("KRAP_ZONES", "KRAP_SET", "KRAP_TEST", "KRAP_MESH",
                      "KRAP_CALC", "KRAP_QGL_CORNERS",
-                     "KRAP_QGL_LOG", "KRAP_EXPORT", "KRAP_CENTER"):
+                     "KRAP_QGL_LOG", "KRAP_EXPORT", "KRAP_CENTER",
+                     "KRAP_SCAN_SPEED_TEST"):
             self.gcode.register_command(
                 name, getattr(self, "cmd_" + name),
                 desc=getattr(self, "cmd_" + name + "_help"))
@@ -1691,6 +1695,7 @@ class KRAP:
             "last_mesh": self.last_mesh,
             "mesh_masks": self.mesh_masks,
             "printing_guard": self._printing_guard(),
+            "speed_test": self.speed_test,
         }
         st.update(self.plan)
         return st
@@ -2792,6 +2797,431 @@ class KRAP:
                               % (target, pt[0], pt[1]))
             return
         raise gcmd.error("KRAP: no clear route to the %s centre" % target)
+
+    cmd_KRAP_SCAN_SPEED_TEST_help = (
+        "Find the fastest accurate mesh scan speed: slow reference scans,"
+        " then scans at rising speeds compared against them. SPEEDS=50,100,..."
+        " REF_SPEED=20 TOLERANCE=0.010 MAX_DEVIATION=0.025 ROWS=9"
+        " LAYER_HEIGHT=0.2 (only to show the error as a share of a layer)")
+
+    def _scan_backend(self):
+        """'beacon', 'klipper' or 'kalico' (native rapid_scan), or None."""
+        try:
+            fn = self.gcode.ready_gcode_handlers.get(self.mesh_base)
+            helper = handler_owner(fn)
+            if type(helper).__name__ == "BeaconMeshHelper" and \
+                    helper.beacon.default_probe_method == "proximity":
+                return "beacon"
+        except Exception:
+            pass
+        bm = self.printer.lookup_object("bed_mesh", None)
+        rb = self._rapid_backend(bm) if bm is not None else None
+        return rb[0] if rb else None
+
+    def _zero_ref(self, bm):
+        """[bed_mesh] zero_reference_position (as configured), or None."""
+        for obj in (getattr(bm, "bmc", None), self._beacon_helper()):
+            v = getattr(obj, "zero_ref_pos", None)
+            if v is not None and len(v) >= 2:
+                return (float(v[0]), float(v[1]))
+        return None
+
+    def _beacon_helper(self):
+        try:
+            h = handler_owner(self.gcode.ready_gcode_handlers.get(
+                self.mesh_base))
+            return h if type(h).__name__ == "BeaconMeshHelper" else None
+        except Exception:
+            return None
+
+    def _temps(self):
+        """Bed, nozzle and Beacon coil temperatures, for the speed test log."""
+        now = self.reactor.monotonic()
+        out = {}
+        heaters = self.printer.lookup_object("heaters", None)
+        for name, key in (("heater_bed", "bed"), ("extruder", "nozzle")):
+            try:
+                t, target = heaters.lookup_heater(name).get_temp(now)
+                out[key] = round(t, 2)
+                out[key + "_target"] = round(target, 1)
+            except Exception:
+                pass
+        helper = self._beacon_helper()
+        coil = getattr(getattr(helper, "beacon", None), "last_temp", None)
+        if coil is not None:
+            out["coil"] = round(coil, 2)
+        return out
+
+    @staticmethod
+    def _diff_stats(m, ref, dx, dy, along_y=False):
+        """How scan m differs from ref: offset (uniform drift), tilt across
+        X and Y (non-uniform drift), row alternation and the scan lag that
+        best explains it (a reading delay along the scan direction shifts
+        alternate rows opposite ways), and what's left once offset and tilt
+        are removed (the part speed can cause): average, max and RMS, and
+        RMS at the row ends (where the toolhead turns round) and in the
+        middle. All in mm."""
+        ny, nx = len(ref), len(ref[0])
+        d = [[m[j][i] - ref[j][i] for i in range(nx)] for j in range(ny)]
+        cx, cy = (nx - 1) * dx / 2., (ny - 1) * dy / 2.
+        pts = [(i * dx - cx, j * dy - cy, d[j][i])
+               for j in range(ny) for i in range(nx)]
+        n = float(len(pts))
+        off = sum(p[2] for p in pts) / n
+        sxx = sum(p[0] * p[0] for p in pts)
+        syy = sum(p[1] * p[1] for p in pts)
+        sxy = sum(p[0] * p[1] for p in pts)
+        sxz = sum(p[0] * p[2] for p in pts)
+        syz = sum(p[1] * p[2] for p in pts)
+        det = sxx * syy - sxy * sxy
+        gx = (sxz * syy - syz * sxy) / det if det else 0.
+        gy = (syz * sxx - sxz * sxy) / det if det else 0.
+        rms = math.sqrt(sum((p[2] - off) ** 2 for p in pts) / n)
+        worst = max(abs(p[2] - off) for p in pts)
+        flat = [[d[j][i] - off - gx * (i * dx - cx) - gy * (j * dy - cy)
+                 for i in range(nx)] for j in range(ny)]
+        rms_flat = math.sqrt(sum(v * v for r in flat for v in r) / n)
+        avg_flat = sum(abs(v) for r in flat for v in r) / n
+        max_flat = max(abs(v) for r in flat for v in r)
+        # the two points at each end of every scan row
+        if along_y:
+            ends = [flat[j][i] for i in range(nx) for j in range(ny)
+                    if j < 2 or j >= ny - 2]
+            mid = [flat[j][i] for i in range(nx) for j in range(2, ny - 2)]
+        else:
+            ends = [v for r in flat for i, v in enumerate(r)
+                    if i < 2 or i >= nx - 2]
+            mid = [v for r in flat for v in r[2:nx - 2]]
+        q = lambda vs: math.sqrt(sum(v * v for v in vs) / len(vs)) \
+            if vs else 0.
+        rows = [sum(r) / nx for r in flat]
+        ev = [v for k, v in enumerate(rows) if k % 2 == 0]
+        od = [v for k, v in enumerate(rows) if k % 2 == 1]
+        alt = (sum(ev) / len(ev) - sum(od) / len(od)) if ev and od else 0.
+        # lag: flat ~= lag * sign(row) * dref/dx
+        num = den = 0.
+        for j in range(ny):
+            sgn = 1. if j % 2 == 0 else -1.
+            for i in range(1, nx - 1):
+                g = (ref[j][i + 1] - ref[j][i - 1]) / (2. * dx)
+                num += flat[j][i] * sgn * g
+                den += g * g
+        lag = num / den if den > 1e-12 else None
+        return {"rms": rms, "worst": worst, "offset": off,
+                "tilt_x": gx * (nx - 1) * dx, "tilt_y": gy * (ny - 1) * dy,
+                "row_alternation": alt, "lag_mm": lag, "rms_flat": rms_flat,
+                "avg_flat": avg_flat, "max_flat": max_flat,
+                "rms_ends": q(ends), "rms_middle": q(mid)}
+
+    SPEED_CSV = (
+        ("profile", "profile"), ("speed", "speed"), ("time", "time"),
+        ("seconds", "seconds"), ("pass", "pass"),
+        ("avg_mm", "avg_flat"), ("max_mm", "max_flat"),
+        ("rms_mm", "rms_flat"), ("rms_row_ends_mm", "rms_ends"),
+        ("rms_middle_mm", "rms_middle"), ("offset_mm", "offset"),
+        ("tilt_x_mm", "tilt_x"), ("tilt_y_mm", "tilt_y"),
+        ("scan_lag_mm", "lag_mm"), ("row_alternation_mm", "row_alternation"),
+        ("rms_with_tilt_mm", "rms"), ("worst_with_tilt_mm", "worst"),
+        ("samples", "samples"), ("invalid", "invalid"),
+        ("clusters", "clusters"))
+
+    def _write_speed_log(self, data):
+        """krap_scan_speed.json (everything, matrices included) and
+        krap_scan_speed.csv (one row per scan) in the config folder.
+        Returns the file names written."""
+        import json
+        folder = os.path.dirname(self.qgl_file) if self.qgl_file else None
+        if not folder:
+            return []
+        rows = []
+        for sc in data["scans"]:
+            st = dict(sc.get("vs_ref") or sc.get("vs_ref_a") or {})
+            st.update({k: sc.get(k) for k in ("profile", "speed", "time",
+                       "seconds", "pass", "samples", "invalid", "clusters")})
+            for when in ("start", "end"):
+                for k, v in (sc.get("temps_" + when) or {}).items():
+                    st["%s_%s" % (k, when)] = v
+            rows.append(st)
+        temp_cols = []
+        for r in rows:
+            for k in r:
+                if (k.endswith("_start") or k.endswith("_end")) and \
+                        k not in temp_cols:
+                    temp_cols.append(k)
+        head = [h for h, _k in self.SPEED_CSV] + temp_cols
+        keys = [k for _h, k in self.SPEED_CSV] + temp_cols
+
+        def cell(v):
+            if v is None:
+                return ""
+            if isinstance(v, bool):
+                return "pass" if v else "FAIL"
+            if isinstance(v, float):
+                return "%.6g" % v
+            return str(v)
+        csv = ",".join(head) + "\n" + "".join(
+            ",".join(cell(r.get(k)) for k in keys) + "\n" for r in rows)
+        written = []
+        for name, body in (("krap_scan_speed.json", json.dumps(data)),
+                           ("krap_scan_speed.csv", csv)):
+            path = os.path.join(folder, name)
+            try:
+                with open(path + ".tmp", "w") as f:
+                    f.write(body)
+                os.replace(path + ".tmp", path)
+                written.append(name)
+            except (IOError, OSError):
+                logging.exception("KRAP: could not write %s", name)
+        return written
+
+    def _speed_profiles(self, bm):
+        st = bm.get_status(self.reactor.monotonic())
+        return sorted(n for n in (st.get("profiles") or {})
+                      if n.startswith("krap_speed_"))
+
+    def cmd_KRAP_SCAN_SPEED_TEST(self, gcmd):
+        if gcmd.get_int("CLEAR", 0):
+            bm = self.printer.lookup_object("bed_mesh")
+            names = self._speed_profiles(bm)
+            for n in names:
+                self.gcode.run_script_from_command(
+                    "BED_MESH_PROFILE REMOVE=%s" % n)
+            gcmd.respond_info("KRAP: removed %d speed test meshes" % len(names))
+            return
+        backend = self._scan_backend()
+        if backend is None:
+            raise gcmd.error("KRAP: no scanning probe found (needs Beacon in"
+                             " proximity mode, or a probe with rapid_scan)")
+        th = self.printer.lookup_object("toolhead")
+        st = th.get_status(self.reactor.monotonic())
+        if any(a not in st["homed_axes"] for a in "xyz"):
+            raise gcmd.error("KRAP: home all axes first")
+        bm = self.printer.lookup_object("bed_mesh")
+        vmax, accel = st["max_velocity"], st["max_accel"]
+        # test area: the middle of the zone-safe mesh area
+        safe, _ = self.planner.plan_mesh(self._zone_list())
+        if safe is None:
+            raise gcmd.error("KRAP: no zone-safe area to scan")
+        w = min(gcmd.get_float("WIDTH", 200., above=20.), safe.x1 - safe.x0)
+        h = min(gcmd.get_float("HEIGHT", 120., above=10.), safe.y1 - safe.y0)
+        cx, cy = (safe.x0 + safe.x1) / 2., (safe.y0 + safe.y1) / 2.
+        # keep the mesh's zero reference inside the test area (Beacon and
+        # bed_mesh want to measure it)
+        zr = self._zero_ref(bm)
+        if zr is not None:
+            cx = min(max(cx, zr[0] - w / 2. + 2.), zr[0] + w / 2. - 2.)
+            cy = min(max(cy, zr[1] - h / 2. + 2.), zr[1] + h / 2. - 2.)
+            cx = min(max(cx, safe.x0 + w / 2.), safe.x1 - w / 2.)
+            cy = min(max(cy, safe.y0 + h / 2.), safe.y1 - h / 2.)
+        area = Rect(cx - w / 2., cy - h / 2., cx + w / 2., cy + h / 2.)
+        rows = gcmd.get_int("ROWS", 9, minval=3)
+        along_y = self.machine.direction == "y"
+        cols = max(5, int(round((h if along_y else w) / 10.)) + 1)
+        ref_speed = gcmd.get_float("REF_SPEED", 20., above=0.)
+        tol = gcmd.get_float("TOLERANCE", 0.010, above=0.)
+        max_dev = gcmd.get_float("MAX_DEVIATION", 0.025, above=0.)
+        # to put the error in scale: as a share of a typical layer
+        layer = gcmd.get_float("LAYER_HEIGHT", 0.2, above=0.)
+        raw = gcmd.get("SPEEDS", None)
+        if raw:
+            speeds = sorted(float(v) for v in raw.split(","))
+        else:
+            speeds = [v for v in (50, 75, 100, 150, 200, 250, 300, 400, 500,
+                                  600, 800, 1000, 1200) if v <= vmax]
+        speeds = [v for v in speeds if v <= vmax]
+        if not speeds:
+            raise gcmd.error("KRAP: no test speeds at or below max_velocity"
+                             " %.0f" % vmax)
+        prev = bm.get_status(self.reactor.monotonic()).get("profile_name")
+        count = (rows, cols) if along_y else (cols, rows)
+        base = "%s MESH_MIN=%.3f,%.3f MESH_MAX=%.3f,%.3f PROBE_COUNT=%d,%d" % (
+            self.mesh_base, area.x0, area.y0, area.x1, area.y1,
+            count[0], count[1])
+        row_len = (area.y1 - area.y0) if along_y else (area.x1 - area.x0)
+        # each scan is kept as its own mesh profile to compare heightmaps;
+        # meshes from an earlier test are replaced
+        for n in self._speed_profiles(bm):
+            self.gcode.run_script_from_command("BED_MESH_PROFILE REMOVE=%s" % n)
+
+        log_scans = []
+
+        def scan(speed, name):
+            if backend == "beacon":
+                extra = "SPEED=%.1f RUNS=1" % speed
+            else:
+                extra = "METHOD=rapid_scan SCAN_SPEED=%.1f" % speed
+            entry = {"profile": name, "speed": speed,
+                     "time": time.strftime("%H:%M:%S"),
+                     "temps_start": self._temps(), "messages": []}
+            # keep what the probe reports (sample counts, invalid samples)
+            # for the log, without repeating it in the console every scan
+            orig_respond = self.gcode.respond_info
+
+            def respond(msg, log=True):
+                entry["messages"].append(msg)
+                logging.info("KRAP speed test: %s", msg)
+            t0 = self.reactor.monotonic()
+            self._probing += 1
+            self.gcode.respond_info = respond
+            try:
+                self.gcode.run_script_from_command(
+                    "%s %s PROFILE=%s" % (base, extra, name))
+            finally:
+                self.gcode.respond_info = orig_respond
+                self._probing -= 1
+            secs = self.reactor.monotonic() - t0
+            m = [list(r) for r in bm.get_mesh().get_probed_matrix()]
+            entry.update({"seconds": round(secs, 2),
+                          "temps_end": self._temps(), "matrix": m})
+            text = "\n".join(entry["messages"])
+            for key, pat in (("samples", r"Sampled (\d+) total points"),
+                             ("invalid", r"Encountered (\d+) invalid"),
+                             ("clusters", r"binned in (\d+) clusters")):
+                hit = re.search(pat, text)
+                if hit:
+                    entry[key] = int(hit.group(1))
+            log_scans.append(entry)
+            return m, secs
+
+        gcmd.respond_info(
+            "KRAP scan speed test (%s): %s, %d x %d points, %d speeds after"
+            " two reference scans at %.0f mm/s" % (
+                backend, area.fmt(), cols, rows, len(speeds), ref_speed))
+        gdx = (area.x1 - area.x0) / (count[0] - 1)
+        gdy = (area.y1 - area.y0) / (count[1] - 1)
+
+        def stats(m, ref):
+            if len(m) != len(ref) or any(len(a) != len(b)
+                                         for a, b in zip(m, ref)):
+                return None
+            return self._diff_stats(m, ref, gdx, gdy, along_y)
+        results = []
+        drift = None
+        limit = tol
+        noise_rms = 0.
+        try:
+            r1, _t = scan(ref_speed, "krap_speed_ref_a")
+            r2, _t = scan(ref_speed, "krap_speed_ref_b")
+            ref = [[(a + b) / 2. for a, b in zip(x, y)] for x, y in zip(r1, r2)]
+            dg = stats(r2, r1)
+            if dg:
+                log_scans[1]["vs_ref_a"] = dg
+                # probe noise: the two slow scans, drift (offset, tilt) removed
+                noise_rms = dg["rms_flat"] / math.sqrt(2.)
+                limit = max(tol, 2 * noise_rms)
+            for v in speeds:
+                try:
+                    m, secs = scan(v, "krap_speed_%04d" % int(round(v)))
+                    dg = stats(m, ref)
+                except Exception as e:
+                    results.append((v, None, None, False, ""))
+                    gcmd.respond_info("  %5.0f mm/s  scan failed: %s"
+                                      % (v, str(e)[:80]))
+                    continue
+                ramp = v * v / accel             # accel + decel distance
+                note = ""
+                if ramp > 0.5 * row_len:
+                    note = " (full speed for only %d%% of each row)" % max(
+                        0, int(100 * (1 - ramp / row_len)))
+                # judged with drift (offset and tilt) removed: the error
+                # speed adds, overall and at the row ends
+                ok = dg is not None and dg["rms_flat"] <= limit and \
+                    dg["rms_ends"] <= limit and dg["max_flat"] <= max_dev
+                results.append((v, dg, secs, ok, note))
+                if dg:
+                    log_scans[-1]["vs_ref"] = dg
+                log_scans[-1]["pass"] = ok
+                gcmd.respond_info(
+                    "  %5.0f mm/s  %s  %s%s" % (
+                        v, "pass" if ok else "FAIL",
+                        "avg %.4f  max %.4f mm (%.1f%% of a %g mm layer)" % (
+                            dg["avg_flat"], dg["max_flat"],
+                            100. * dg["max_flat"] / layer, layer)
+                        if dg else "incomplete mesh", note))
+            if gcmd.get_int("DRIFT_CHECK", 1):
+                # the same slow scan again: any difference is drift over the
+                # test, not speed
+                r3, _t = scan(ref_speed, "krap_speed_ref_end")
+                drift = stats(r3, r1)
+                if drift:
+                    log_scans[-1]["vs_ref_a"] = drift
+        finally:
+            try:
+                if prev and not prev.startswith("krap_speed_"):
+                    self.gcode.run_script_from_command(
+                        "BED_MESH_PROFILE LOAD=%s" % prev)
+                else:
+                    self.gcode.run_script_from_command("BED_MESH_CLEAR")
+            except Exception:
+                logging.exception("KRAP: could not restore the mesh")
+        best = None
+        for v, dg, secs, ok, note in results:
+            if not ok:
+                break
+            best = (v, secs, note)
+        files = self._write_speed_log({
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"), "backend": backend,
+            "area": area.as_list(), "probe_count": list(count),
+            "direction": self.machine.direction, "ref_speed": ref_speed,
+            "tolerance": tol, "max_deviation": max_dev, "limit": limit,
+            "layer_height": layer,
+            "probe_noise": noise_rms, "max_velocity": vmax,
+            "max_accel": accel, "recommended": best[0] if best else None,
+            "scans": log_scans})
+        # summary for the KRAP page chart (until the next restart)
+        self.speed_test = {
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"), "backend": backend,
+            "layer_height": layer,
+            "limit": limit, "max_deviation": max_dev,
+            "probe_noise": noise_rms,
+            "recommended": best[0] if best else None,
+            "drift": None if drift is None else {
+                k: drift[k] for k in ("offset", "tilt_x", "tilt_y", "rms")},
+            "scans": [{"speed": v, "pass": ok, "seconds": secs,
+                       "avg": dg["avg_flat"] if dg else None,
+                       "max": dg["max_flat"] if dg else None,
+                       "rms": dg["rms_flat"] if dg else None,
+                       "ends": dg["rms_ends"] if dg else None,
+                       "middle": dg["rms_middle"] if dg else None}
+                      for v, dg, secs, ok, note in results]}
+        lines = []
+        if best is None:
+            lines.append("KRAP: no tested speed matched the slow scan. Try"
+                         " lower SPEEDS=, or check the probe's calibration")
+        else:
+            lines.append("KRAP: fastest accurate scan speed %.0f mm/s (every"
+                         " speed up to it passed). Set it as speed: %.0f in"
+                         " [bed_mesh]" % (best[0], best[0]))
+            bd = next((dg for v, dg, _s, _o, _n in results
+                       if v == best[0]), None)
+            if bd:
+                lines.append("  at that speed the worst point is off by %.4f mm:"
+                             " %.1f%% of a %g mm layer" % (
+                                 bd["max_flat"],
+                                 100. * bd["max_flat"] / layer, layer))
+            if best[2]:
+                lines.append("  note: at that speed the toolhead never reaches"
+                             " full speed for much of each row; a longer"
+                             " WIDTH tests it properly")
+            if best[0] == speeds[-1]:
+                lines.append("  every speed passed, up to the highest tested"
+                             " (%.0f mm/s)" % best[0])
+        if drift and max(abs(drift["tilt_x"]), abs(drift["tilt_y"]),
+                         abs(drift["offset"])) > limit:
+            lines.append("  the surface drifted %.3f mm during the test"
+                         " (temperatures changing?); drift is removed before"
+                         " judging" % max(abs(drift["tilt_x"]),
+                                          abs(drift["tilt_y"]),
+                                          abs(drift["offset"])))
+        lines.append("  avg/max: height difference from the slow scans, in"
+                     " mm, drift removed. Pass: under %.4f RMS (row ends too)"
+                     " and %.3f max" % (limit, max_dev))
+        if files:
+            lines.append("  details: %s in the config folder; chart on the"
+                         " KRAP page" % " and ".join(files))
+        lines.append("  each scan is kept as a krap_speed_* mesh; remove them"
+                     " with KRAP_SCAN_SPEED_TEST CLEAR=1 before SAVE_CONFIG")
+        gcmd.respond_info("\n".join(lines))
 
     cmd_KRAP_EXPORT_help = ("Write the red zones as slicer collision volumes"
                             " (OrcaSlicer text), STL and STEP files into the"
