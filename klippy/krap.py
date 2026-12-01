@@ -1,8 +1,10 @@
 # KRAP - Klipper Red-zone Aware Purge
 #
-# Red zones (keep-out zones): every kinematic move the toolhead accepts is
-# checked against the configured [krap_redzone] boxes, and a move whose path
-# would enter one is refused before it is queued.
+# Red zones (keep-out zones): every kinematic move the toolhead accepts,
+# except the passes of an X/Y home, is checked against the configured
+# [krap_redzone] boxes, and a move whose path would enter one is refused
+# before it is queued. X/Y homes are checked on their own: at G28, before
+# anything moves, and at homing:home_rails_begin, inside the home.
 #
 # Planner: from the config (stepper travel, bed limits, probe offset, scan
 # settings and red zones) it works out
@@ -15,7 +17,8 @@
 #
 # Works on mainline Klipper and Kalico: it uses the config wrapper,
 # printer.lookup_object(), object get_status(), the toolhead's kinematics
-# object and Move.move_error(), and imports nothing from klippy itself.
+# object and Move.move_error(), toolhead.drip_move() and the homing events,
+# and imports nothing from klippy itself.
 #
 # Copyright (C) 2026 SeeingREDTonight (Red)
 #
@@ -2398,9 +2401,11 @@ class KRAP:
     def _g28_check(self, gcmd):
         """Refuse a G28 before anything moves when an axis it homes would
         sweep through a red zone at the other axis's known position. An
-        axis whose cross axis homes earlier in this G28, or isn't homed, is
-        left to the backstop inside the home (_on_home_rails_begin). In
-        move mode the clearance axis goes to _g28_clearance instead."""
+        axis whose cross axis homes earlier in this G28 is left to the
+        backstop inside the home (_on_home_rails_begin). One whose cross
+        axis isn't homed can't be judged by anyone: the backstop needs it
+        homed too (under the default require_homed: xy). In move mode the
+        clearance axis goes to _g28_clearance instead."""
         if not self.enabled or not self._homing_supported:
             return
         try:
@@ -2426,8 +2431,9 @@ class KRAP:
                     pos = self.toolhead.get_position()
                     continue
                 if kind != "known":
-                    # B homes earlier in this G28, or is unknown: the
-                    # backstop judges A at B's real position
+                    # B homes earlier in this G28: the backstop judges A at
+                    # B's real post-home position. B unknown: nobody can
+                    # judge A's home (the backstop needs B homed too)
                     continue
                 zone, _start, _end = self._home_sweep(a, self._xy_rails[a],
                                                       pos, homed)
