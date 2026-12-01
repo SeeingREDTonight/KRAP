@@ -1,0 +1,9 @@
+[
+  {
+    "title": "KRAP",
+    "href": "/server/krap",
+    "target": "_self",
+    "position": 45,
+    "icon": "M3,3H21V21H3V3M5,5V19H19V5H5M5,15H9V19H5V15M15,15H19V19H15V15M10.5,8.5H13.5V11.5H10.5V8.5"
+  }
+]

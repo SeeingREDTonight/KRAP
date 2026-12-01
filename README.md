@@ -1,0 +1,416 @@
+# KRAP: Klipper Red-zone Aware Purge
+
+*Yes, it's really called that. It also really stops your toolhead hitting things.*
+
+KRAP keeps your toolhead out of places it can crash, and plans bed meshing and gantry leveling around those places for you. It's a native Python plugin for **Klipper** and **Kalico**: no macros to copy and no values to paste.
+
+You describe each obstacle (a motor mount, a bed clip, a doorframe-sized nozzle wiper) as a **red zone**. KRAP then:
+
+- **Blocks any move into a red zone**, from any source (macros, the console, the slicer), the same way Klipper blocks moves past the axis limits.
+- **Plans the bed mesh around the zones.** It works out the biggest area the probe can reach without the toolhead entering a zone. With a Beacon (or another scanning probe), it can scan the whole bed in one pass that narrows to squeeze between obstacles, then fills the few unreachable points from the slope of their neighbours.
+- **Plans the QGL probe points** so the gantry levels as wide as it safely can.
+- **Fills in your config for you.** Write `krap` instead of numbers in `[bed_mesh]` and `[quad_gantry_level]`, and KRAP puts its planned values there at startup.
+- **Learns your gantry pivot points** from your own QGL runs, so QGL needs fewer passes (optional).
+- Adds a **KRAP page to Mainsail** with a live map of the zones, mesh plan, QGL points and toolhead, plus a heightmap that leaves out the filled-in points.
+
+> **Status:** red zones, mesh/QGL planning, placeholders and the Mainsail page are working and in daily use. **Adaptive purging** (the "Purge" in the name) is the next feature and isn't built yet. Until then, the P is silent.
+
+![KRAP page in Mainsail](docs/page.png)
+
+---
+
+## Contents
+
+- [Requirements](#requirements)
+- [Install](#install)
+- [Finding your red zones](#finding-your-red-zones)
+- [Configuration](#configuration)
+- [Bed mesh](#bed-mesh)
+- [QGL](#qgl)
+- [The KRAP page](#the-krap-page)
+- [Commands](#commands)
+- [Updating and uninstalling](#updating-and-uninstalling)
+- [Troubleshooting](#troubleshooting-when-krap-hits-the-fan)
+- [License](#license)
+
+---
+
+## Requirements
+
+- Klipper or Kalico, recent enough to have `[bed_mesh]` `ADAPTIVE` support.
+- Moonraker and Mainsail for the KRAP page (optional; the Klipper side works without them).
+- Any probe. The single-pass mesh that squeezes between obstacles needs a scanning probe: Beacon, or a probe that uses Klipper/Kalico's own `rapid_scan` mesh method. Other probes get a mesh stitched together from several smaller ones.
+- Tested on CoreXY with a quad gantry (Sovol SV08). Red zones themselves work on any kinematics.
+
+## Install
+
+### With the install script (recommended)
+
+SSH into your printer, then:
+
+```bash
+cd ~
+git clone https://github.com/SeeingREDTonight/KRAP.git
+cd KRAP
+./install.sh
+```
+
+The script:
+
+1. Links `krap.py` and `krap_redzone.py` into Klipper. It uses `klippy/plugins/` on Kalico and `klippy/extras/` on mainline Klipper, chosen automatically.
+2. Links the KRAP page component into Moonraker.
+3. Hides those links from Klipper's and Moonraker's git, so the update manager doesn't call them "dirty".
+4. Copies `krap.cfg` into your config folder. **An existing `krap.cfg` is never overwritten.**
+5. Asks before adding `[include krap.cfg]` as the first line of `printer.cfg`, and keeps a backup (`printer.cfg.before-krap`).
+6. Adds `[krap_ui]` to `moonraker.conf`, and asks whether to add KRAP to the update manager.
+7. Adds the KRAP link to Mainsail's sidebar (`.theme/navi.json`), keeping any links already there.
+8. Asks before restarting Klipper and Moonraker.
+
+Re-running it is safe, and fixes broken links. If your folders aren't in the usual places, tell it where they are:
+
+```bash
+KLIPPER_DIR=~/kalico MOONRAKER_DIR=~/moonraker CONFIG_DIR=~/printer_data/config ./install.sh
+```
+
+Options: `--yes` answers yes to every question, and `--uninstall` removes everything the script added except your config files.
+
+After installing, **KRAP does nothing until you add red zones.** Freshly installed KRAP is harmless. Keep it that way by measuring them next: see [Finding your red zones](#finding-your-red-zones).
+
+### Manual install
+
+<details>
+<summary>Step by step, if you'd rather not run the script</summary>
+
+```bash
+cd ~ && git clone https://github.com/SeeingREDTonight/KRAP.git
+
+# Kalico:
+ln -sf ~/KRAP/klippy/krap.py         ~/klipper/klippy/plugins/krap.py
+ln -sf ~/KRAP/klippy/krap_redzone.py ~/klipper/klippy/plugins/krap_redzone.py
+# mainline Klipper: same two lines, but into ~/klipper/klippy/extras/
+
+# KRAP page
+ln -sf ~/KRAP/moonraker/krap_ui.py ~/moonraker/moonraker/components/krap_ui.py
+
+# keep the update manager from reporting Klipper/Moonraker as dirty
+echo "klippy/plugins/krap*.py" >> ~/klipper/.git/info/exclude      # or klippy/extras/
+echo "moonraker/components/krap_ui.py" >> ~/moonraker/.git/info/exclude
+
+cp ~/KRAP/config/krap.cfg ~/printer_data/config/
+```
+
+Then:
+
+- Put `[include krap.cfg]` on the **first line** of `printer.cfg`. It must come before `[bed_mesh]`, `[quad_gantry_level]` and your probe section for placeholders to work.
+- Add the contents of [`moonraker/moonraker.conf.example`](moonraker/moonraker.conf.example) to `moonraker.conf`.
+- Add the entry in [`mainsail/navi.json`](mainsail/navi.json) to `~/printer_data/config/.theme/navi.json`. Create the file if it doesn't exist; it's a JSON list, so put the entry inside the existing `[ ]`.
+- Restart Moonraker and Klipper.
+
+</details>
+
+---
+
+## Finding your red zones
+
+A red zone is a box the **nozzle** must never enter. You measure it by homing the printer and slowly jogging the toolhead towards the obstacle until it nearly touches, then reading the position Mainsail shows.
+
+### How zone values work
+
+Each zone is a `[krap_redzone <name>]` section in `krap.cfg`. Values are **nozzle coordinates**: the same numbers Mainsail's toolhead panel shows.
+
+| Setting | Meaning |
+|---|---|
+| `x_min: 318` | the zone starts at X318 and goes **up** (to the right) |
+| `x_max: 19` | the zone starts at X19 and goes **down** (to the left) |
+| `y_min` / `y_max` | the same for Y: `y_max` covers the front, `y_min` the back |
+| `z_min` / `z_max` | the same for Z (optional) |
+| *(left out)* | the zone carries on forever in that direction |
+
+A position is blocked only if it's inside the range on **every** axis given. The values themselves are safe: the nozzle may touch the edge and slide along it.
+
+So the zone for a front-left corner obstacle is just two numbers: "left of X19 **and** in front of Y27".
+
+| Obstacle in the… | Settings to use |
+|---|---|
+| front-left corner | `x_max`, `y_max` |
+| front-right corner | `x_min`, `y_max` |
+| back-left corner | `x_max`, `y_min` |
+| back-right corner | `x_min`, `y_min` |
+| along the whole front edge | `y_max` only |
+| an island in the middle | `x_min`, `x_max`, `y_min`, `y_max` |
+
+### Before you start
+
+- **Remove or disable any existing red zones** for the obstacle you're measuring (`KRAP_SET ENABLE=0`), or KRAP will stop you short of it.
+- **Check the whole toolhead**, not just the nozzle. Probes (a Beacon hangs below and behind the nozzle), fan ducts, cable chains and umbilicals usually hit first. You're measuring the first contact of anything.
+- **Think about height.** On a printer whose gantry moves in Z (Voron 2.4, SV08 and similar), obstacles on the gantry move with it, so measure at any height and leave Z out of the zone. If the obstacle is fixed to the frame or bed (a bed clip, a wiper), measure with the nozzle at the lowest height it will travel at, and look at the [Z note](#obstacles-that-are-only-low-down) below.
+- **Keep your hands clear**, and keep one hand near the emergency stop for the first few moves.
+
+### Step by step: one corner obstacle
+
+This example measures an obstacle in the **front-left** corner. For other corners, swap the directions as shown in the table above.
+
+**1. Home everything and lift Z.**
+
+```
+G28
+G90
+G1 Z10 F600
+```
+
+**2. Find the Y edge (how far forward the obstacle reaches).**
+
+Move to the far left, well behind the obstacle, near the middle of the bed in Y:
+
+```
+G1 X0 Y150 F3000
+```
+
+If X0 itself isn't reachable that far left, use the lowest X you can. The idea is to line the toolhead up with the obstacle, then approach it in Y only.
+
+Now jog **towards the front** (minus Y) with Mainsail's jog buttons:
+
+- 10 mm steps while there's plenty of room;
+- 1 mm steps once you're within about 15 mm;
+- 0.1 mm steps for the last millimetre.
+
+Watch from the side. Stop when the toolhead nearly touches the obstacle, or when a piece of paper slid between them starts to drag. Read **Y** from Mainsail's toolhead panel, or send `M114`. Call it **Y_edge**.
+
+**3. Find the X edge (how far right the obstacle reaches).**
+
+Move back out, then to the front of the bed, well to the right of the obstacle:
+
+```
+G1 Y150 F3000
+G1 X150 F3000
+G1 Y0 F3000
+```
+
+If Y0 isn't reachable there, use the lowest Y you can.
+
+Jog **towards the left** (minus X) the same way: big steps, then small, then 0.1 mm. Stop at the first near-contact and read **X**. Call it **X_edge**.
+
+**4. Write the zone.** In `krap.cfg`:
+
+```ini
+[krap_redzone front_left]
+x_max: 19     # X_edge
+y_max: 27     # Y_edge
+```
+
+**5. Add clearance.** Rather than rounding your numbers, set a `margin` in `[krap]`. It grows every zone by that many mm on each side:
+
+```ini
+[krap]
+margin: 3
+```
+
+**6. Restart and check.** Send `RESTART`, home, then:
+
+```
+KRAP_ZONES
+KRAP_TEST X=5 Y=5
+```
+
+`KRAP_ZONES` lists the zones as KRAP sees them, margin included. `KRAP_TEST` checks a move from the current position without making it, and should report `BLOCKED by 'front_left'`.
+
+Then test it for real, slowly, from a safe spot:
+
+```
+G1 X50 Y50 F3000
+G1 X5 Y5 F600
+```
+
+The second move should be refused with an error starting `KRAP: move enters red zone 'front_left'`, and the toolhead shouldn't move at all.
+
+Finally open the KRAP page: the zone should be drawn as a red hatched box exactly where the obstacle is.
+
+### Obstacles that are only low down
+
+If something only sticks up a little (a bed clip, a purge bucket), add `z_max` so the zone only applies below that height:
+
+```ini
+[krap_redzone bed_clip]
+x_min: 150
+x_max: 170
+y_max: 8
+z_max: 4      # blocked only while the nozzle is below Z4
+```
+
+To find `z_max`, park the nozzle just beside the obstacle and jog Z down until the lowest part of the toolhead is level with the top of the obstacle. Read Z.
+
+### Measuring tips
+
+- **Measure each edge twice**, approaching from a little further away the second time. The two readings should agree within a few tenths of a millimetre.
+- **Never measure with the motors off.** Pushing the toolhead by hand loses its position, so the numbers would mean nothing. KRAP only enforces zones once X and Y are homed for the same reason (see `require_homed`).
+- **Check the homing position.** Homing moves aren't checked against zones (the position isn't known yet), so make sure homing itself doesn't drive into an obstacle.
+- **Several obstacles?** Give each its own section with its own name, such as `[krap_redzone front_right]` or `[krap_redzone wiper]`.
+
+---
+
+## Configuration
+
+Everything lives in `krap.cfg`. Every `[krap]` option is optional.
+
+```ini
+[krap]
+#enabled: True            # master switch (KRAP_SET ENABLE=0/1 at runtime)
+#margin: 0                # mm added around every zone
+#require_homed: xy        # zones are enforced once these axes are homed
+#override_bed_mesh: True  # BED_MESH_CALIBRATE from anywhere goes through KRAP
+#full_mesh: continuous    # continuous | multi | single (see Bed mesh)
+#max_scans: 4             # most scans a multi mesh may use
+#qgl_log: False           # log QGL runs (needed to learn the gantry corners)
+
+# Planner
+#bed_min: 0,0             # bed corners in machine coordinates
+#bed_max: 337,347         #   (default: the X/Y travel limits)
+#probe_inset: 5           # keep the probe this far inside the bed edge
+#probe_offset: 0,29.5     # default: read from your probe section
+#mesh_direction: x        # default: [beacon] mesh_main_direction
+#mesh_overscan: 1         # default: [beacon] mesh_overscan
+#mesh_spacing: 5.2,3.9    # mm between points; default: from probe_count
+#adaptive_margin: 5       # KRAP_MESH ADAPTIVE=1 margin around objects
+
+[krap_redzone front_left]
+x_max: 19
+y_max: 27
+#enabled: True            # start disabled with False
+```
+
+### Bed limits
+
+If your nozzle can travel past the edge of the bed, set `bed_min` and `bed_max` to where the bed actually is. KRAP then keeps the probe on the bed (minus `probe_inset`) when planning meshes and QGL points. If you leave them out, the bed is assumed to cover the full travel.
+
+### Placeholders: let KRAP fill in your config
+
+Instead of working out mesh limits and QGL points yourself, write `krap`:
+
+```ini
+[bed_mesh]
+mesh_min: krap
+mesh_max: krap
+
+[quad_gantry_level]
+points: krap
+gantry_corners: krap    # only after learning them, see QGL
+```
+
+At startup KRAP replaces each `krap` with values planned from your zones, bed limits and probe offset, before Klipper reads those sections. Change a zone, restart, and the mesh and QGL follow. This only works if `[include krap.cfg]` comes **before** those sections, so make it the first line of `printer.cfg`.
+
+On Kalico you can also use `${krap.mesh_min}`, `${krap.mesh_max}` and `${krap.qgl_points}` anywhere Kalico allows `${section.option}`.
+
+---
+
+## Bed mesh
+
+With `override_bed_mesh: True` (the default), **every** `BED_MESH_CALIBRATE` goes through KRAP: from Mainsail, KlipperScreen, HelixScreen, your print-start macro or the slicer. You don't need to change any macros.
+
+| You send | KRAP does |
+|---|---|
+| `BED_MESH_CALIBRATE` | full bed mesh, avoiding the zones (see below) |
+| `BED_MESH_CALIBRATE ADAPTIVE=1` | mesh only where the print is, kept inside the safe area |
+| `BED_MESH_CALIBRATE MESH_MIN=… MESH_MAX=…` | your area, trimmed to the safe area if needed |
+| anything with `MESH_RADIUS` (round beds) | passed straight through untouched |
+
+### Full-bed modes (`full_mesh`)
+
+- **`continuous`** (default, scanning probes): one scan of the whole bed. Rows near the obstacles get shorter to squeeze between them, and the few points the probe can't reach are filled from the slope of their measured neighbours. Works with Beacon's own scan, and with probes using the `rapid_scan` mesh method on Klipper or Kalico.
+- **`multi`**: several rectangular meshes, each clear of the zones, stitched into one, then the gaps are filled the same way. Used automatically for probes that can't do a continuous scan.
+- **`single`**: one plain rectangle, the largest the probe can reach without entering a zone. No filling.
+
+Whichever mode is used, the result is a normal Klipper mesh profile that Mainsail displays as usual. Mainsail can't tell which points were filled in, so use the [KRAP page's heightmap](#the-krap-page) for that.
+
+Beacon users keep Beacon's features: multiple passes (`mesh_runs`), averaging, zero reference and so on. KRAP only changes where the probe goes.
+
+---
+
+## QGL
+
+### Safe probe points
+
+`points: krap` in `[quad_gantry_level]` places the four QGL probe points as far apart as possible, with the probe inside the bed and the **nozzle** (QGL moves the nozzle, not the probe) clear of every zone. `KRAP_CALC` prints them if you'd rather paste numbers.
+
+### Learning the gantry corners (optional)
+
+QGL works out each Z motor's correction from `gantry_corners`: where the gantry pivots on each Z drive. Stock values are often a guess, and a wrong guess means extra QGL passes. KRAP can learn the real pivots from your own QGL runs:
+
+1. Set `qgl_log: True` in `[krap]` and restart.
+2. Run `QUAD_GANTRY_LEVEL` a few times, ideally starting from a tilted gantry: turn the motors off, nudge one corner, home, then QGL.
+3. Run `KRAP_QGL_CORNERS` to see the fitted corners, their uncertainty, and how much a first correction would leave over with the current and fitted corners.
+4. When it says the fit is trusted, run `KRAP_QGL_CORNERS APPLY=1`, then set `gantry_corners: krap` in `[quad_gantry_level]` so they're used after every restart.
+
+`KRAP_QGL_LOG` lists recent runs (each pass's range, which corner was furthest out) and checks each Z motor for **slack**: a motor that consistently moves a little more or less than asked when going down. A motor flagged there is worth checking for belt tension or a loose pulley.
+
+Logging is **off by default** and stays on your printer. Data is kept in `krap_qgl.json` in your config folder.
+
+---
+
+## The KRAP page
+
+Open **KRAP** in Mainsail's sidebar, or go to `http://<printer>/server/krap`.
+
+- **Map:** travel, bed, probe reach, red zones, the planned mesh (scan path or scan rectangles, with filled-in points marked), the last mesh, QGL points (nozzle and probe), print objects and the toolhead, live. Hover for coordinates and whether that spot is blocked.
+- **Red zones:** turn zones on and off without a restart. Turning one off asks for confirmation.
+- **Machine / Mesh plan / QGL points:** what KRAP planned and where each value came from, with ready-to-paste config.
+- **Heightmap:** the loaded mesh profile, top-down, with the slope-filled points left out. The colour scale and the range only use measured points. Hover for values; tick the box to show the filled points hatched.
+
+![Heightmap with filled points shown](docs/heightmap.png)
+
+The page only uses Moonraker's normal printer API. If it says Moonraker refused the request, add your computer to `trusted_clients` in `moonraker.conf`.
+
+---
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `KRAP_ZONES` | list the red zones (margin included) and whether each is enforced |
+| `KRAP_SET ENABLE=0\|1 [ZONE=name]` | turn all zones, or one zone, off or on until restart |
+| `KRAP_TEST X= Y= [Z=] [X0= Y0= Z0=]` | check whether a move (from the current position, or from X0/Y0/Z0) would enter a zone, without moving |
+| `KRAP_CALC` | print the plan: probe reach, mesh area, QGL points, filled placeholders |
+| `KRAP_MESH [ADAPTIVE=1] [...]` | red-zone-safe mesh; the same as `BED_MESH_CALIBRATE` when `override_bed_mesh` is on |
+| `KRAP_QGL_CORNERS [APPLY=1] [RESET=1]` | fit the QGL gantry corners from logged runs; apply them, or clear the data |
+| `KRAP_QGL_LOG [COUNT=n]` | recent QGL runs and the Z motor slack check |
+
+---
+
+## Updating and uninstalling
+
+If you let the installer add KRAP to Moonraker's update manager, KRAP shows up in Mainsail's **Machine → Update Manager** like everything else. (That needs this repository to be public.) Otherwise:
+
+```bash
+cd ~/KRAP && git pull
+```
+
+Then restart Klipper. Updating never touches your `krap.cfg`.
+
+To clear KRAP off your printer:
+
+```bash
+~/KRAP/install.sh --uninstall
+```
+
+This removes the links, the git excludes and the sidebar entry. It deliberately leaves your config alone. Then:
+
+- remove `[include krap.cfg]` from `printer.cfg`, and replace any `krap` placeholders with numbers **first**, or Klipper won't start;
+- remove `[krap_ui]` and `[update_manager krap]` from `moonraker.conf`;
+- delete `krap.cfg`, `krap_qgl.json`, `krap_mesh.json` and `~/KRAP` if you like.
+
+---
+
+## Troubleshooting (when KRAP hits the fan)
+
+- **Klipper won't start: "`gantry_corners` is 'krap' but…"**: there's not enough learned QGL data yet. Put numbers back in `gantry_corners`, turn on `qgl_log`, run a few QGLs, then switch back.
+- **"Can not update MCU … as it is shutdown" after a restart**: the MCU was already in shutdown when Klipper restarted. Send `FIRMWARE_RESTART`.
+- **A move I expected to work is refused**: `KRAP_TEST` with the move's start and end shows which zone it hits. Remember that `margin` makes every zone bigger, and moves are checked along their whole path, not just the end point.
+- **The mesh is several scans instead of one continuous scan**: continuous needs Beacon's own proximity scan (not `PROBE_METHOD=contact`), or `METHOD=rapid_scan` on a probe that supports it. Anything else falls back to stitched scans. Check `full_mesh` in `[krap]` too.
+- **The KRAP page isn't in the sidebar**: check `.theme/navi.json` in your config folder, then hard-refresh Mainsail (Ctrl+F5).
+
+---
+
+## License
+
+GPLv3, the same as Klipper. See [LICENSE](LICENSE).
+
+KRAP is by Red ([SeeingREDTonight](https://github.com/SeeingREDTonight)), who is fully aware of what he named it.

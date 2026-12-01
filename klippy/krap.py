@@ -1,0 +1,2382 @@
+# KRAP - Klipper Red-zone Aware Purge
+#
+# Red zones (keep-out zones): every kinematic move the toolhead accepts is
+# checked against the configured [krap_redzone] boxes, and a move whose path
+# would enter one is refused before it is queued.
+#
+# Planner: from the config (stepper travel, bed limits, probe offset, scan
+# settings and red zones) it works out
+#   - QGL points and bed mesh limits that respect the red zones. A value of
+#     "krap" in [quad_gantry_level] points or [bed_mesh] mesh_min / mesh_max
+#     is replaced with them while the config loads. [include krap.cfg] must
+#     come above those sections (and above the probe section).
+#   - KRAP_MESH: the largest mesh whose whole scan path stays clear of the
+#     red zones (full bed, or ADAPTIVE=1 around the printed objects)
+#
+# Works on mainline Klipper and Kalico: it uses the config wrapper,
+# printer.lookup_object(), object get_status(), the toolhead's kinematics
+# object and Move.move_error(), and imports nothing from klippy itself.
+#
+# Copyright (C) 2026 SeeingREDTonight (Red)
+#
+# This file may be distributed under the terms of the GNU GPLv3 license.
+import logging
+import math
+import os
+
+AXES = "xyz"
+INF = float("inf")
+EDGE_PAD = 0.05  # mm kept between planned edges and zone faces (rounding)
+PLACEHOLDER = "krap"
+PROBE_SECTIONS = ("beacon", "probe", "bltouch", "smart_effector",
+                  "probe_eddy_current", "cartographer", "scanner",
+                  "load_cell_probe")
+QGL_NAMES = ("front left", "rear left", "rear right", "front right")
+
+
+# ---- red zone geometry ---------------------------------------------------
+def parse_zone(config):
+    """(name, lo, hi) from a [krap_redzone <name>] section."""
+    parts = config.get_name().split(None, 1)
+    if len(parts) != 2 or not parts[1].strip():
+        raise config.error(
+            "KRAP: use [krap_redzone <name>], e.g. [krap_redzone front_left]")
+    name = parts[1].strip()
+    lo, hi, any_bound = [], [], False
+    for a in AXES:
+        vmin = config.getfloat(a + "_min", None)
+        vmax = config.getfloat(a + "_max", None)
+        any_bound |= vmin is not None or vmax is not None
+        vmin = -INF if vmin is None else vmin
+        vmax = INF if vmax is None else vmax
+        if vmin >= vmax:
+            raise config.error("KRAP: red zone '%s' has %s_min >= %s_max"
+                               % (name, a, a))
+        lo.append(vmin)
+        hi.append(vmax)
+    if not any_bound:
+        raise config.error("KRAP: red zone '%s' has no bounds and would"
+                           " block the whole machine" % name)
+    return name, tuple(lo), tuple(hi)
+
+
+class Box:
+    """Open axis-aligned box: its faces are the last allowed positions."""
+
+    def __init__(self, name, lo, hi, enabled=True):
+        self.name = name
+        self.cfg_lo, self.cfg_hi = tuple(lo), tuple(hi)
+        self.lo, self.hi = self.cfg_lo, self.cfg_hi
+        self.enabled = enabled
+
+    def apply_margin(self, margin):
+        self.lo = tuple(v - margin for v in self.cfg_lo)
+        self.hi = tuple(v + margin for v in self.cfg_hi)
+
+    def contains(self, p, naxes=3):
+        return all(self.lo[i] < p[i] < self.hi[i] for i in range(naxes))
+
+    def blocks(self, start, end, naxes=3):
+        """True if the straight path start->end goes into the box.
+
+        A move that starts inside the box and ends outside it is allowed:
+        the box is convex, so that path only leaves. That way the toolhead
+        can always be driven out of a zone it ended up in.
+        naxes=2 ignores Z (used by the planner, which is conservative).
+        """
+        if self.contains(start, naxes):
+            return self.contains(end, naxes)
+        # Liang-Barsky clip of the segment against the open box.
+        t0, t1 = 0.0, 1.0
+        for i in range(naxes):
+            p, d = start[i], end[i] - start[i]
+            lo, hi = self.lo[i], self.hi[i]
+            if d == 0.0:
+                if p <= lo or p >= hi:
+                    return False
+                continue
+            ta, tb = (lo - p) / d, (hi - p) / d
+            if ta > tb:
+                ta, tb = tb, ta
+            if ta > t0:
+                t0 = ta
+            if tb < t1:
+                t1 = tb
+            if t0 >= t1:
+                return False
+        return True
+
+    def describe(self):
+        def fmt(v):
+            return "-" if v in (INF, -INF) else "%.2f" % v
+        return " ".join("%s[%s..%s]" % (a.upper(), fmt(self.lo[i]),
+                                         fmt(self.hi[i]))
+                        for i, a in enumerate(AXES)
+                        if (self.lo[i], self.hi[i]) != (-INF, INF))
+
+    def get_status(self, eventtime=None):
+        st = {"enabled": self.enabled}
+        for i, a in enumerate(AXES):
+            # None instead of inf so Moonraker can JSON-encode it
+            st[a + "_min"] = None if self.lo[i] == -INF else self.lo[i]
+            st[a + "_max"] = None if self.hi[i] == INF else self.hi[i]
+        return st
+
+
+def find_hit(zones, start, end, naxes=3):
+    for zone in zones:
+        if zone.enabled and zone.blocks(start, end, naxes):
+            return zone
+    return None
+
+
+# ---- planner geometry ----------------------------------------------------
+class Rect:
+    def __init__(self, x0, y0, x1, y1):
+        self.x0, self.y0, self.x1, self.y1 = x0, y0, x1, y1
+
+    def valid(self, min_size=0.0):
+        return self.x1 - self.x0 > min_size and self.y1 - self.y0 > min_size
+
+    def area(self):
+        return (self.x1 - self.x0) * (self.y1 - self.y0)
+
+    def overlaps(self, o):
+        # self closed, o open: touching faces is fine
+        return (self.x0 < o.x1 and self.x1 > o.x0
+                and self.y0 < o.y1 and self.y1 > o.y0)
+
+    def intersect(self, o):
+        return Rect(max(self.x0, o.x0), max(self.y0, o.y0),
+                    min(self.x1, o.x1), min(self.y1, o.y1))
+
+    def as_list(self):
+        return [round(v, 3) for v in (self.x0, self.y0, self.x1, self.y1)]
+
+    def fmt(self):
+        return "%.2f,%.2f -> %.2f,%.2f" % (self.x0, self.y0, self.x1, self.y1)
+
+
+def largest_clear_rect(region, obstacles, min_size=1.0):
+    """Biggest axis-aligned rectangle inside region touching no obstacle.
+
+    With axis-aligned obstacles the optimum always has its edges on the
+    region's edges or on obstacle faces, so trying every combination of
+    those is exact. Fine for a handful of zones.
+    """
+    xs, ys = {region.x0, region.x1}, {region.y0, region.y1}
+    for o in obstacles:
+        for v in (o.x0, o.x1):
+            if region.x0 < v < region.x1:
+                xs.add(v)
+        for v in (o.y0, o.y1):
+            if region.y0 < v < region.y1:
+                ys.add(v)
+    xs, ys = sorted(xs), sorted(ys)
+    best = None
+    for i, x0 in enumerate(xs):
+        for x1 in xs[i + 1:]:
+            for j, y0 in enumerate(ys):
+                for y1 in ys[j + 1:]:
+                    r = Rect(x0, y0, x1, y1)
+                    if not r.valid(min_size):
+                        continue
+                    if best is not None and r.area() <= best.area():
+                        continue
+                    if any(r.overlaps(o) for o in obstacles):
+                        continue
+                    best = r
+    return best
+
+
+class Machine:
+    """Everything the planner needs, read from the config at load time."""
+
+    def __init__(self, config, krap_cfg):
+        travel = []
+        for axis in ("x", "y"):
+            sect = "stepper_" + axis
+            if not config.has_section(sect):
+                raise config.error(
+                    "KRAP: no [%s] section; the planner supports cartesian"
+                    " and corexy style printers" % sect)
+            sc = config.getsection(sect)
+            travel.append((sc.getfloat("position_min", 0., note_valid=False),
+                           sc.getfloat("position_max", note_valid=False)))
+        self.travel = Rect(travel[0][0], travel[1][0],
+                           travel[0][1], travel[1][1])
+        bmin = krap_cfg.getfloatlist("bed_min", None, count=2)
+        bmax = krap_cfg.getfloatlist("bed_max", None, count=2)
+        self.bed_defined = bool(bmin or bmax)
+        bmin = bmin or (self.travel.x0, self.travel.y0)
+        bmax = bmax or (self.travel.x1, self.travel.y1)
+        self.bed = Rect(bmin[0], bmin[1], bmax[0], bmax[1])
+        self.inset = krap_cfg.getfloat("probe_inset", 5.0, minval=0.0)
+        # probe offset
+        off = krap_cfg.getfloatlist("probe_offset", None, count=2)
+        if off is not None:
+            self.offset, self.offset_src = tuple(off), "[krap] probe_offset"
+        else:
+            self.offset, self.offset_src = self._find_probe(config)
+        # scan direction / overscan
+        beacon = (config.getsection("beacon")
+                  if config.has_section("beacon") else None)
+        d = krap_cfg.get("mesh_direction", None)
+        if d is None and beacon is not None:
+            d = beacon.get("mesh_main_direction", "x", note_valid=False)
+        self.direction = (d or "x").lower().strip()
+        if self.direction not in ("x", "y"):
+            raise config.error("KRAP: mesh_direction must be x or y")
+        os = krap_cfg.getfloat("mesh_overscan", None, minval=0.)
+        if os is not None:
+            self.overscan, self.scan_src = os, "[krap] mesh_overscan"
+        elif beacon is not None:
+            os = beacon.getfloat("mesh_overscan", -1., note_valid=False)
+            if os >= 0.:
+                self.overscan, self.scan_src = os, "[beacon] mesh_overscan"
+            else:
+                # Beacon picks its own overscan when negative; assume a
+                # generous value rather than copy its formula.
+                self.overscan = 10.
+                self.scan_src = "assumed (Beacon auto overscan)"
+        elif config.has_section("bed_mesh"):
+            self.overscan = config.getsection("bed_mesh").getfloat(
+                "scan_overshoot", 0., note_valid=False)
+            self.scan_src = "[bed_mesh] scan_overshoot"
+        else:
+            self.overscan, self.scan_src = 0., "none"
+
+    @staticmethod
+    def _find_probe(config):
+        for sc in config.get_prefix_sections(""):
+            name = sc.get_name()
+            if name.split()[0] not in PROBE_SECTIONS:
+                continue
+            fc = config.fileconfig
+            if not (fc.has_option(name, "x_offset")
+                    or fc.has_option(name, "y_offset")):
+                continue
+            return ((sc.getfloat("x_offset", 0., note_valid=False),
+                     sc.getfloat("y_offset", 0., note_valid=False)),
+                    "[%s]" % name)
+        return (0., 0.), "none found (0,0)"
+
+
+class Planner:
+    def __init__(self, machine):
+        self.m = machine
+
+    def probe_reach(self):
+        """Area the probe can measure: on the bed (inset) and reachable."""
+        m, (xo, yo), i = self.m, self.m.offset, self.m.inset
+        return Rect(max(m.bed.x0 + i, m.travel.x0 + xo),
+                    max(m.bed.y0 + i, m.travel.y0 + yo),
+                    min(m.bed.x1 - i, m.travel.x1 + xo),
+                    min(m.bed.y1 - i, m.travel.y1 + yo))
+
+    def mesh_obstacles(self, zones):
+        """Red zones moved into probe coordinates and grown by overscan.
+
+        A mesh rectangle is safe if it overlaps none of these: the scan path
+        is the rectangle shifted by -offset and stretched by the overscan
+        along the scan direction. Zones are treated as full height.
+        """
+        (xo, yo), os = self.m.offset, self.m.overscan
+        ox = os if self.m.direction == "x" else 0.
+        oy = os if self.m.direction == "y" else 0.
+        p = EDGE_PAD
+        return [Rect(z.lo[0] + xo - ox - p, z.lo[1] + yo - oy - p,
+                     z.hi[0] + xo + ox + p, z.hi[1] + yo + oy + p)
+                for z in zones if z.enabled]
+
+    def plan_mesh(self, zones, area=None):
+        reach = self.probe_reach()
+        region = reach if area is None else reach.intersect(area)
+        if not region.valid(1.0):
+            return None, region
+        return largest_clear_rect(region, self.mesh_obstacles(zones)), region
+
+    def nozzle_ok(self, zones, n):
+        t = self.m.travel
+        if not (t.x0 <= n[0] <= t.x1 and t.y0 <= n[1] <= t.y1):
+            return False
+        return not any(z.enabled and z.contains(n, 2) for z in zones)
+
+    def plan_qgl(self, zones):
+        """Four nozzle points (FL, RL, RR, FR) as a rectangle, as wide as
+        possible, with the probe on the bed, no point in a red zone and no
+        straight move between them crossing one."""
+        reach = self.probe_reach()
+        xo, yo = self.m.offset
+        nz = Rect(reach.x0 - xo, reach.y0 - yo, reach.x1 - xo, reach.y1 - yo)
+        p = EDGE_PAD
+        cx, cy = {nz.x0, nz.x1}, {nz.y0, nz.y1}
+        for z in zones:
+            if not z.enabled:
+                continue
+            for v in (z.lo[0] - p, z.hi[0] + p):
+                if nz.x0 < v < nz.x1:
+                    cx.add(v)
+            for v in (z.lo[1] - p, z.hi[1] + p):
+                if nz.y0 < v < nz.y1:
+                    cy.add(v)
+        cx, cy = sorted(cx), sorted(cy)
+        best = None
+        for i, x0 in enumerate(cx):
+            for x1 in cx[i + 1:]:
+                for j, y0 in enumerate(cy):
+                    for y1 in cy[j + 1:]:
+                        r = Rect(x0, y0, x1, y1)
+                        if best is not None and r.area() <= best.area():
+                            continue
+                        pts = [(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
+                        if not all(self.nozzle_ok(zones, q) for q in pts):
+                            continue
+                        if any(find_hit(zones, pts[k], pts[(k + 1) % 4], 2)
+                               for k in range(4)):
+                            continue
+                        best = r
+        if best is None:
+            return None
+        return [(best.x0, best.y0), (best.x0, best.y1),
+                (best.x1, best.y1), (best.x1, best.y0)]
+
+
+class Grid:
+    """Shared mesh grid: every scan's points land on these lines."""
+
+    def __init__(self, rect, nx, ny):
+        # Klipper's bed_mesh truncates point spacing to 0.01 mm; use the
+        # same spacing so scans from Klipper and Beacon land on these points
+        import math
+        sx = math.floor((rect.x1 - rect.x0) / (nx - 1) * 100. + 1e-6) / 100.
+        sy = math.floor((rect.y1 - rect.y0) / (ny - 1) * 100. + 1e-6) / 100.
+        self.nx, self.ny, self.step = nx, ny, (sx, sy)
+        self.xs = [rect.x0 + i * sx for i in range(nx)]
+        self.ys = [rect.y0 + j * sy for j in range(ny)]
+        self.rect = Rect(rect.x0, rect.y0, self.xs[-1], self.ys[-1])
+
+    # far edge nudged up so Klipper's truncated spacing comes out exact
+    PAD = 0.004
+
+    def mesh_args(self, r):
+        return "MESH_MIN=%.4f,%.4f MESH_MAX=%.4f,%.4f" % (
+            r.x0, r.y0, r.x1 + self.PAD, r.y1 + self.PAD)
+
+    def rect_of(self, ix):
+        i0, i1, j0, j1 = ix
+        return Rect(self.xs[i0], self.ys[j0], self.xs[i1], self.ys[j1])
+
+    def point_clear(self, i, j, obstacles):
+        x, y = self.xs[i], self.ys[j]
+        return not any(o.x0 < x < o.x1 and o.y0 < y < o.y1
+                       for o in obstacles)
+
+
+def _edge_candidates(vals, lows, highs):
+    """Grid indices a scan edge can sit on: the ends, and the last/first
+    grid line before/after each obstacle face."""
+    n = len(vals)
+    out = {0, n - 1}
+    for v in lows:
+        k = [i for i in range(n) if vals[i] <= v]
+        if k:
+            out.add(k[-1])
+    for v in highs:
+        k = [i for i in range(n) if vals[i] >= v]
+        if k:
+            out.add(k[0])
+    return sorted(out)
+
+
+def plan_cover(grid, obstacles, max_scans=4, min_points=3):
+    """Greedy set of grid-aligned scan rectangles (index ranges) whose scan
+    paths are clear, covering as many grid points as possible. Later scans
+    are grown by one line into earlier ones when clear, so the stitch has a
+    shared row or column to level against."""
+    nx, ny = grid.nx, grid.ny
+    cx = _edge_candidates(grid.xs, [o.x0 for o in obstacles],
+                          [o.x1 for o in obstacles])
+    cy = _edge_candidates(grid.ys, [o.y0 for o in obstacles],
+                          [o.y1 for o in obstacles])
+
+    def clear(ix):
+        r = grid.rect_of(ix)
+        return not any(r.overlaps(o) for o in obstacles)
+
+    covered = [[False] * nx for _ in range(ny)]
+    scans = []
+    for _ in range(max_scans):
+        # prefix sums of still-uncovered points
+        ps = [[0] * (nx + 1) for _ in range(ny + 1)]
+        for j in range(ny):
+            row = 0
+            for i in range(nx):
+                row += 0 if covered[j][i] else 1
+                ps[j + 1][i + 1] = ps[j][i + 1] + row
+
+        def gain(i0, i1, j0, j1):
+            return (ps[j1 + 1][i1 + 1] - ps[j0][i1 + 1]
+                    - ps[j1 + 1][i0] + ps[j0][i0])
+        best = None
+        for a, i0 in enumerate(cx):
+            for i1 in cx[a + 1:]:
+                if i1 - i0 + 1 < min_points:
+                    continue
+                for b, j0 in enumerate(cy):
+                    for j1 in cy[b + 1:]:
+                        if j1 - j0 + 1 < min_points:
+                            continue
+                        g = gain(i0, i1, j0, j1)
+                        if best is not None and g <= best[0]:
+                            continue
+                        if clear((i0, i1, j0, j1)):
+                            best = (g, [i0, i1, j0, j1])
+        if best is None or best[0] < min_points * min_points:
+            break
+        ix = best[1]
+        if scans:
+            # one shared line with what's already covered, where clear
+            for k, step in ((0, -1), (1, 1), (2, -1), (3, 1)):
+                trial = list(ix)
+                trial[k] += step
+                lim = nx - 1 if k < 2 else ny - 1
+                if not 0 <= trial[k] <= lim or not clear(tuple(trial)):
+                    continue
+                if k < 2:
+                    line = [(trial[k], j) for j in range(ix[2], ix[3] + 1)]
+                else:
+                    line = [(i, trial[k]) for i in range(ix[0], ix[1] + 1)]
+                if any(covered[j][i] for i, j in line):
+                    ix = trial
+        scans.append(tuple(ix))
+        for j in range(ix[2], ix[3] + 1):
+            for i in range(ix[0], ix[1] + 1):
+                covered[j][i] = True
+    return scans, covered
+
+
+def slope_fill(matrix, measured):
+    """Fill unmeasured points by continuing the slope of the nearest two
+    measured points along each row and column, averaged, and kept within
+    the measured range. Returns the number of points filled."""
+    ny, nx = len(matrix), len(matrix[0])
+    vals = [matrix[j][i] for j in range(ny) for i in range(nx)
+            if measured[j][i]]
+    lo, hi = min(vals), max(vals)
+    filled = 0
+    todo = [(i, j) for j in range(ny) for i in range(nx)
+            if not measured[j][i]]
+    for i, j in todo:
+        ests, nearest = [], None
+        for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            ci, cj, d = i + di, j + dj, 1
+            while 0 <= ci < nx and 0 <= cj < ny and not measured[cj][ci]:
+                ci, cj, d = ci + di, cj + dj, d + 1
+            if not (0 <= ci < nx and 0 <= cj < ny):
+                continue
+            a = matrix[cj][ci]
+            if nearest is None or d < nearest[0]:
+                nearest = (d, a)
+            bi, bj = ci + di, cj + dj
+            if 0 <= bi < nx and 0 <= bj < ny and measured[bj][bi]:
+                b = matrix[bj][bi]
+                ests.append(a + (a - b) * d)
+            else:
+                ests.append(a)
+        if ests:
+            v = sum(ests) / len(ests)
+        elif nearest is not None:
+            v = nearest[1]
+        else:
+            v = sum(vals) / len(vals)
+        matrix[j][i] = min(hi, max(lo, v))
+        filled += 1
+    return filled
+
+
+# ---- QGL gantry corner learning -------------------------------------------
+def qgl_weights(pts, c):
+    """Bilinear share of each Z drive (FL, RL, RR, FR) at each probe point
+    for pivot rectangle c = (x_left, x_right, y_front, y_back)."""
+    xl, xr, yf, yb = c
+    out = []
+    for x, y in pts:
+        u = (x - xl) / (xr - xl)
+        v = (y - yf) / (yb - yf)
+        out.append(((1 - u) * (1 - v), (1 - u) * v, u * v, u * (1 - v)))
+    return out
+
+
+def qgl_adjust(pts, z, c):
+    """The Z adjustments QGL itself computes (same maths as
+    quad_gantry_level.probe_finalize) for gantry-relative heights z."""
+    xl, xr, yf, yb = c
+
+    def lf(p1, p2):
+        if p1[1] == p2[1]:
+            return 0., p1[1]
+        m = (p2[1] - p1[1]) / (p2[0] - p1[0])
+        return m, p1[1] - m * p1[0]
+
+    def pl(f, x):
+        return f[0] * x + f[1]
+    s03 = lf((pts[0][0], z[0]), (pts[3][0], z[3]))
+    s12 = lf((pts[1][0], z[1]), (pts[2][0], z[2]))
+    a = lf((pts[0][1], pl(s03, xl)), (pts[1][1], pl(s12, xl)))
+    b = lf((pts[0][1], pl(s03, xr)), (pts[1][1], pl(s12, xr)))
+    h = [pl(a, yf), pl(a, yb), pl(b, yb), pl(b, yf)]
+    avg = sum(h) / 4.
+    return [avg - v for v in h]
+
+
+def _solve(A, b):
+    """Gaussian elimination for a small dense system."""
+    n = len(b)
+    M = [list(A[i]) + [b[i]] for i in range(n)]
+    for col in range(n):
+        piv = max(range(col, n), key=lambda r: abs(M[r][col]))
+        if abs(M[piv][col]) < 1e-18:
+            raise ZeroDivisionError("singular")
+        M[col], M[piv] = M[piv], M[col]
+        for r in range(n):
+            if r != col:
+                f = M[r][col] / M[col][col]
+                for k in range(col, n + 1):
+                    M[r][k] -= f * M[col][k]
+    return [M[i][n] / M[i][i] for i in range(n)]
+
+
+def fit_gantry_corners(transitions, start, iters=60):
+    """Fit the Z pivot rectangle from QGL passes. transitions: list of
+    {"pts": [[x, y]*4], "d": [dz*4], "a": [adj*4]} where d is how much each
+    probe point's gantry-relative height changed after adjustment a.
+    A per-pass constant (horizontal_move_z changes) is removed. Returns
+    (corners, sd, rms) or None."""
+    def resid(c):
+        out = []
+        for t in transitions:
+            W = qgl_weights(t["pts"], c)
+            e = [sum(W[k][i] * t["a"][i] for i in range(4)) - t["d"][k]
+                 for k in range(4)]
+            m = sum(e) / 4.
+            out.extend(v - m for v in e)
+        return out
+
+    def jac(c, r0):
+        J = []
+        for p in range(4):
+            cc = list(c)
+            cc[p] += 0.01
+            r1 = resid(cc)
+            J.append([(a - b) / 0.01 for a, b in zip(r1, r0)])
+        return [list(row) for row in zip(*J)]   # rows: residuals
+    c = list(start)
+    lam = 1e-3
+    r = resid(c)
+    cost = sum(v * v for v in r)
+    for _ in range(iters):
+        J = jac(c, r)
+        JTJ = [[sum(J[k][i] * J[k][j] for k in range(len(J)))
+                for j in range(4)] for i in range(4)]
+        g = [sum(J[k][i] * r[k] for k in range(len(J))) for i in range(4)]
+        improved = False
+        for _try in range(10):
+            A = [[JTJ[i][j] * (1 + lam if i == j else 1) for j in range(4)]
+                 for i in range(4)]
+            try:
+                step = _solve(A, [-v for v in g])
+            except ZeroDivisionError:
+                return None
+            cn = [a + b for a, b in zip(c, step)]
+            if cn[0] >= cn[1] or cn[2] >= cn[3]:
+                lam *= 10
+                continue
+            rn = resid(cn)
+            cn_cost = sum(v * v for v in rn)
+            if cn_cost < cost:
+                c, r, cost, lam = cn, rn, cn_cost, max(lam / 10, 1e-9)
+                improved = True
+                break
+            lam *= 10
+        if not improved or max(abs(v) for v in step) < 1e-4:
+            break
+    n = len(r)
+    dof = n - 4 - len(transitions)
+    if dof <= 0:
+        return None
+    s2 = cost / dof
+    J = jac(c, r)
+    JTJ = [[sum(J[k][i] * J[k][j] for k in range(n)) for j in range(4)]
+           for i in range(4)]
+    sd = []
+    for i in range(4):
+        e = [0.] * 4
+        e[i] = 1.
+        try:
+            sd.append((_solve(JTJ, e)[i] * s2) ** .5)
+        except (ZeroDivisionError, ValueError):
+            sd.append(float("inf"))
+    return c, sd, (cost / n) ** .5
+
+
+def trusted_fit(transitions, start):
+    """Fit only when there is enough tilt data and the result is tight."""
+    big = [t for t in transitions if t.get("range", 0) >= 0.1]
+    if len(transitions) < 3 or len(big) < 3:
+        return None
+    res = fit_gantry_corners(transitions, start)
+    if res is None or max(res[1]) > 10.:
+        return None
+    return res
+
+
+def direction_offsets(transitions, c, min_move=1e-5):
+    """Per-motor extra travel on downward Z corrections, with the gantry
+    corners held at c. A motor with slack in its drive moves a fixed bit
+    more (or less) than commanded whenever it goes down. Returns
+    (offsets, sd, counts) in mm, or None. counts = downward moves seen."""
+    X, Y = [], []
+    counts = [0] * 4
+    for t in transitions:
+        W = qgl_weights(t["pts"], c)
+        a = t["a"]
+        s = [-1.0 if v < -min_move else 0.0 for v in a]
+        for i in range(4):
+            counts[i] += s[i] != 0
+        e = [sum(W[k][i] * a[i] for i in range(4)) - t["d"][k]
+             for k in range(4)]
+        x = [[W[k][i] * s[i] for i in range(4)] for k in range(4)]
+        em = sum(e) / 4.
+        xm = [sum(x[k][i] for k in range(4)) / 4. for i in range(4)]
+        for k in range(4):
+            X.append([x[k][i] - xm[i] for i in range(4)])
+            Y.append(-(e[k] - em))
+    n = len(Y)
+    dof = n - 4 - len(transitions)
+    if dof <= 0 or min(counts) == 0:
+        return None
+    XTX = [[sum(r[i] * r[j] for r in X) + (1e-12 if i == j else 0)
+            for j in range(4)] for i in range(4)]
+    XTY = [sum(r[i] * y for r, y in zip(X, Y)) for i in range(4)]
+    try:
+        b = _solve(XTX, XTY)
+        inv = [_solve(XTX, [1.0 if r == i else 0.0 for r in range(4)])
+               for i in range(4)]
+    except ZeroDivisionError:
+        return None
+    res = [y - sum(r[i] * b[i] for i in range(4)) for r, y in zip(X, Y)]
+    s2 = sum(v * v for v in res) / dof
+    sd = [math.sqrt(max(inv[i][i] * s2, 0.0)) for i in range(4)]
+    return b, sd, counts
+
+
+def handler_owner(fn, depth=5):
+    """The object behind a registered gcode handler. Klipper and Kalico
+    register extended commands through a small wrapper function, so the
+    handler's __self__ is not there directly; follow the wrapper's closure
+    back to the bound method."""
+    import types
+    for _ in range(depth):
+        owner = getattr(fn, "__self__", None)
+        if owner is not None:
+            return owner
+        cells = getattr(fn, "__closure__", None) or ()
+        nxt = None
+        for cell in cells:
+            try:
+                v = cell.cell_contents
+            except ValueError:
+                continue
+            if isinstance(v, (types.MethodType, types.FunctionType)):
+                nxt = v
+                break
+        if nxt is None:
+            return None
+        fn = nxt
+    return None
+
+
+def fmt_points(points):
+    return "\n" + "\n".join("%.3f, %.3f" % p for p in points)
+
+
+def fmt_xy(x, y):
+    return "%.3f, %.3f" % (x, y)
+
+
+# ---- main object ---------------------------------------------------------
+class KRAP:
+    def __init__(self, config):
+        self.printer = config.get_printer()
+        self.reactor = self.printer.get_reactor()
+        self.enabled = config.getboolean("enabled", True)
+        self.margin = config.getfloat("margin", 0.0, minval=0.0)
+        self.require_homed = config.get("require_homed", "xy").lower().strip()
+        for a in self.require_homed:
+            if a not in AXES:
+                raise config.error(
+                    "KRAP: require_homed may only contain x, y and z")
+        self.mesh_spacing = config.getfloatlist("mesh_spacing", None,
+                                                count=2)
+        self.adaptive_margin = config.getfloat("adaptive_margin", 5.0,
+                                               minval=0.0)
+        self.override_bed_mesh = config.getboolean("override_bed_mesh", True)
+        self.full_mesh = config.getchoice(
+            "full_mesh", {"continuous": "continuous", "multi": "multi",
+                          "single": "single"}, "continuous")
+        self.max_scans = config.getint("max_scans", 4, minval=1, maxval=8)
+        # off by default: nothing is recorded unless the owner opts in
+        self.qgl_log = config.getboolean("qgl_log", False)
+        self.qgl_file = config.get("qgl_data_file", None)
+        if self.qgl_file is None:
+            try:
+                import os
+                cfgdir = os.path.dirname(os.path.abspath(
+                    self.printer.get_start_args()["config_file"]))
+                self.qgl_file = os.path.join(cfgdir, "krap_qgl.json")
+            except Exception:
+                self.qgl_file = None
+        self.qgl_data = self._qgl_load()
+        self.mesh_file = (os.path.join(os.path.dirname(self.qgl_file),
+                                       "krap_mesh.json")
+                          if self.qgl_file else None)
+        self.mesh_masks = self._json_load(self.mesh_file, {})
+        self.qgl = None
+        # run ids continue across restarts so runs stay distinguishable
+        # (imported/seeded entries may carry text labels: skip those)
+        self._qgl_run = max(
+            [v for v in [t.get("run") for t in self.qgl_data["transitions"]] +
+             [r.get("run") for r in self.qgl_data["runs"]]
+             if isinstance(v, int) and not isinstance(v, bool)] + [0])
+        self._qgl_cur = None
+        self._qgl_prev = None
+        self.mesh_base = "BED_MESH_CALIBRATE"
+        self.machine = Machine(config, config)
+        self.planner = Planner(self.machine)
+        self.zones = {}
+        self.toolhead = None
+        self.kin = None
+        self.plan = {}
+        self.last_mesh = None
+        self.applied = {}
+        self._apply_placeholders(config)
+        self.mesh_cfg = self._read_mesh_config(config)
+        self.printer.register_event_handler("klippy:connect",
+                                            self._handle_connect)
+        self.printer.register_event_handler("klippy:ready",
+                                            self._handle_ready)
+        self.gcode = self.printer.lookup_object("gcode")
+        for name in ("KRAP_ZONES", "KRAP_SET", "KRAP_TEST", "KRAP_MESH",
+                     "KRAP_CALC", "KRAP_QGL_CORNERS",
+                     "KRAP_QGL_LOG"):
+            self.gcode.register_command(
+                name, getattr(self, "cmd_" + name),
+                desc=getattr(self, "cmd_" + name + "_help"))
+
+    # ---- config-time plan and placeholders -------------------------------
+    def _config_zones(self, config):
+        zones = []
+        for sc in config.get_prefix_sections("krap_redzone"):
+            name, lo, hi = parse_zone(sc)
+            z = Box(name, lo, hi,
+                    sc.getboolean("enabled", True, note_valid=False))
+            z.apply_margin(self.margin)
+            zones.append(z)
+        return zones
+
+    def _apply_placeholders(self, config):
+        """Put the planned values into the config before other sections
+        read them. Any option whose value is just "krap" is replaced; the
+        values are also published as [krap] qgl_points / mesh_min /
+        mesh_max for Kalico's ${krap.option} substitution."""
+        zones = self._config_zones(config)
+        reach = self.planner.probe_reach()
+        if not reach.valid(1.0):
+            raise config.error("KRAP: the probe can't reach the bed;"
+                               " check bed_min/bed_max and probe_offset")
+        qgl = self.planner.plan_qgl(zones)
+        learned = self.qgl_data.get("applied")
+        self.qgl_source = "applied" if learned else None
+        if not learned:
+            tr = self.qgl_data.get("transitions", [])
+            pts = [p for t in tr for p in t["pts"]]
+            if pts:
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                res = trusted_fit(tr, (min(xs) - 50, max(xs) + 50,
+                                       min(ys) - 50, max(ys) + 50))
+                if res is not None:
+                    learned = [round(v, 2) for v in res[0]]
+                    self.qgl_source = "fitted at startup"
+        values = {
+            ("quad_gantry_level", "gantry_corners"):
+                ("\n%.2f, %.2f\n%.2f, %.2f" % (learned[0], learned[2],
+                                                 learned[1], learned[3])
+                 if learned else None),
+            ("bed_mesh", "mesh_min"): fmt_xy(reach.x0, reach.y0),
+            ("bed_mesh", "mesh_max"): fmt_xy(reach.x1, reach.y1),
+            ("quad_gantry_level", "points"):
+                fmt_points(qgl) if qgl else None,
+        }
+        fc, me = config.fileconfig, config.get_name()
+        for (sect, opt), val in values.items():
+            if not (fc.has_section(sect) and fc.has_option(sect, opt)):
+                continue
+            raw = fc.get(sect, opt, raw=True)
+            if raw.strip().lower() != PLACEHOLDER:
+                continue
+            if val is None and opt == "gantry_corners":
+                raise config.error(
+                    "KRAP: [quad_gantry_level] gantry_corners is 'krap' but"
+                    " there isn't enough QGL data to work them out yet (needs"
+                    " 3+ corrections from tilts of 0.1 mm or more). Put"
+                    " numbers back for now, set qgl_log: True in [krap], run"
+                    " a few QGLs from a tilted gantry, then switch back to"
+                    " krap")
+            if val is None:
+                raise config.error(
+                    "KRAP: [%s] %s is 'krap' but no set of points clears the"
+                    " red zones" % (sect, opt))
+            fc.set(sect, opt, val)
+            self.applied["%s.%s" % (sect, opt)] = val.strip()
+        # publish for ${krap.option}; read back so they count as used
+        published = {"mesh_min": values[("bed_mesh", "mesh_min")],
+                     "mesh_max": values[("bed_mesh", "mesh_max")]}
+        if qgl:
+            published["qgl_points"] = values[("quad_gantry_level", "points")]
+        if not fc.has_section(me):
+            fc.add_section(me)
+        for opt, val in published.items():
+            if not fc.has_option(me, opt):
+                fc.set(me, opt, val)
+            config.get(opt)
+        if self.applied:
+            logging.info("KRAP: filled placeholders %s",
+                         ", ".join(sorted(self.applied)))
+
+    # ---- BED_MESH_CALIBRATE override -------------------------------------
+    def _handle_ready(self):
+        if self.override_bed_mesh:
+            self._wrap_bed_mesh()
+        if self.qgl_log:
+            self._wrap_qgl()
+        self._refresh_plan()
+
+    # ---- slope-filled point masks (for the heightmap preview) -------------
+    @staticmethod
+    def _json_load(path, default):
+        import json
+        if not path:
+            return default
+        try:
+            with open(path) as f:
+                data = json.load(f)
+            return data if isinstance(data, type(default)) else default
+        except (IOError, OSError, ValueError):
+            return default
+
+    def _remember_mask(self, bm, profile, measured):
+        """Record which points of a saved mesh profile were slope-filled,
+        so the KRAP page can leave them out of its heightmap. The matrix
+        sum identifies the mesh: if the profile is later replaced by one
+        KRAP didn't fill, the sum no longer matches and nothing is hidden."""
+        import json, time
+        try:
+            zm = bm.get_mesh()
+            pm = zm.get_probed_matrix()
+            filled = [[i, j] for j, row in enumerate(measured)
+                      for i, ok in enumerate(row) if not ok]
+            self.mesh_masks[profile] = {
+                "nx": len(pm[0]), "ny": len(pm),
+                "sum": round(sum(v for r in pm for v in r), 5),
+                "filled": filled, "time": time.strftime("%Y-%m-%d %H:%M")}
+            # keep the newest few profiles
+            for old in sorted(self.mesh_masks,
+                              key=lambda n: self.mesh_masks[n].get("time", "")
+                              )[:-20]:
+                del self.mesh_masks[old]
+            if self.mesh_file:
+                tmp = self.mesh_file + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump(self.mesh_masks, f)
+                os.replace(tmp, self.mesh_file)
+        except Exception:
+            logging.exception("KRAP: could not record the filled points")
+
+    # ---- QGL recording ------------------------------------------------------
+    def _qgl_load(self):
+        import json
+        if not self.qgl_file:
+            return {"transitions": [], "runs": []}
+        try:
+            with open(self.qgl_file) as f:
+                data = json.load(f)
+            data.setdefault("transitions", [])
+            data.setdefault("runs", [])
+            return data
+        except (IOError, OSError, ValueError):
+            return {"transitions": [], "runs": []}
+
+    def _qgl_save(self):
+        import json
+        if not self.qgl_file:
+            return
+        try:
+            tmp = self.qgl_file + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(self.qgl_data, f, indent=1)
+            import os
+            os.replace(tmp, self.qgl_file)
+        except (IOError, OSError):
+            logging.exception("KRAP: could not save %s", self.qgl_file)
+
+    def _wrap_qgl(self):
+        qgl = self.printer.lookup_object("quad_gantry_level", None)
+        ph = getattr(qgl, "probe_helper", None)
+        if qgl is None or ph is None or not hasattr(qgl, "gantry_corners") \
+                or not callable(getattr(ph, "finalize_callback", None)):
+            return
+        if getattr(ph.finalize_callback, "_krap_wrapped", False):
+            return
+        self.qgl = qgl
+        orig_fin = ph.finalize_callback
+
+        def finalize(*args):
+            rec = self._qgl_pass(args)
+            if rec is not None:
+                self._qgl_log_pass(rec)
+            res = orig_fin(*args)       # raises on max_adjust: not recorded
+            if rec is not None:
+                self._qgl_record(rec)
+            return res
+        finalize._krap_wrapped = True
+        ph.finalize_callback = finalize
+        orig_cmd = self.gcode.register_command("QUAD_GANTRY_LEVEL", None)
+        if orig_cmd is None:
+            return
+
+        def cmd(gcmd):
+            self._qgl_run += 1
+            self._qgl_prev = None
+            self._qgl_start_run()
+            result = "done"
+            try:
+                orig_cmd(gcmd)
+            except Exception as e:
+                result = "failed: %s" % (str(e).strip().splitlines() or
+                                         ["error"])[0][:120]
+                raise
+            finally:
+                self._qgl_prev = None
+                self._qgl_end_run(result)
+        self.gcode.register_command(
+            "QUAD_GANTRY_LEVEL", cmd,
+            desc="Quad gantry level (KRAP logs each run, see KRAP_QGL_LOG)")
+
+    def _qgl_start_run(self):
+        import time
+        gc = getattr(self.qgl, "gantry_corners", None)
+        tol = getattr(getattr(self.qgl, "retry_helper", None),
+                      "tolerance", None)
+        self._qgl_cur = {
+            "run": self._qgl_run,
+            "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "corners": [[round(v, 2) for v in c] for c in gc] if gc else None,
+            "tolerance": tol, "passes": [], "result": None}
+
+    def _qgl_log_pass(self, rec):
+        if self._qgl_cur is None:       # QGL run without the command wrapper
+            self._qgl_run += 1
+            self._qgl_start_run()
+        pts, zs, adj = rec
+        self._qgl_cur["passes"].append({
+            "pts": [[round(x, 3), round(y, 3)] for x, y in pts],
+            "z": [round(v, 6) for v in zs],
+            "range": round(max(zs) - min(zs), 6),
+            "adj": [round(v, 6) for v in adj]})
+
+    def _qgl_end_run(self, result):
+        run, self._qgl_cur = self._qgl_cur, None
+        if not run or not run["passes"]:
+            return
+        run["result"] = result
+        runs = self.qgl_data.setdefault("runs", [])
+        runs.append(run)
+        del runs[:-100]
+        self._qgl_save()
+
+    def _qgl_pass(self, args):
+        """(points, gantry-relative z, adjustment QGL will apply)"""
+        try:
+            if len(args) == 2:              # Kalico: (offsets, positions)
+                off, positions = args
+                pts = [(p[0] + off[0], p[1] + off[1]) for p in positions]
+                zs = [-p[2] for p in positions]
+            else:                           # Klipper: [ProbeResult]
+                positions = args[0]
+                pts = [(p.bed_x, p.bed_y) for p in positions]
+                zs = [-p.bed_z for p in positions]
+            if len(pts) != 4 or len(self.qgl.gantry_corners) != 2:
+                return None
+            gc = self.qgl.gantry_corners
+            c = (gc[0][0], gc[1][0], gc[0][1], gc[1][1])
+            return pts, zs, qgl_adjust(pts, zs, c)
+        except Exception:
+            logging.exception("KRAP: could not read QGL pass")
+            return None
+
+    def _qgl_record(self, rec):
+        pts, zs, adj = rec
+        prev = self._qgl_prev
+        self._qgl_prev = rec
+        if prev is None:
+            return
+        ppts, pzs, padj = prev
+        if any(abs(a[0] - b[0]) > 0.5 or abs(a[1] - b[1]) > 0.5
+               for a, b in zip(pts, ppts)):
+            return
+        t = {"pts": [[round(x, 3), round(y, 3)] for x, y in pts],
+             "d": [round(a - b, 6) for a, b in zip(zs, pzs)],
+             "a": [round(v, 6) for v in padj],
+             "z": [round(v, 6) for v in pzs],
+             "range": round(max(pzs) - min(pzs), 6),
+             "run": self._qgl_run}
+        tr = self.qgl_data["transitions"]
+        tr.append(t)
+        del tr[:-200]
+        self._qgl_save()
+
+    def _wrap_bed_mesh(self):
+        """Take over BED_MESH_CALIBRATE so every caller (Mainsail,
+        HelixScreen, macros) gets a mesh area that clears the red zones.
+
+        Done at klippy:ready, after Beacon (config load) and any
+        rename_existing macro (klippy:connect) have installed their
+        versions, so KRAP always wraps the final one. The original stays
+        callable as _KRAP_BED_MESH_BASE."""
+        base_name = "_KRAP_BED_MESH_BASE"
+        if self.mesh_base == base_name:
+            return
+        orig = self.gcode.register_command("BED_MESH_CALIBRATE", None)
+        if orig is None:
+            logging.info("KRAP: no BED_MESH_CALIBRATE to wrap")
+            return
+        self.gcode.register_command(
+            base_name, orig, desc="BED_MESH_CALIBRATE as it was before KRAP")
+        self.gcode.register_command(
+            "BED_MESH_CALIBRATE", self.cmd_BED_MESH_CALIBRATE,
+            desc="Bed mesh limited to an area clear of the KRAP red zones")
+        self.mesh_base = base_name
+        logging.info("KRAP: BED_MESH_CALIBRATE now goes through the red zone"
+                     " planner")
+
+    def cmd_BED_MESH_CALIBRATE(self, gcmd):
+        self._run_mesh(gcmd)
+
+    @staticmethod
+    def _read_mesh_config(config):
+        """[bed_mesh] limits and probe_count, for scaling adaptive meshes
+        the way Beacon and Klipper do. None if they can't be read."""
+        if not config.has_section("bed_mesh"):
+            return None
+        bm = config.getsection("bed_mesh")
+        try:
+            mn = bm.getfloatlist("mesh_min", count=2, note_valid=False)
+            mx = bm.getfloatlist("mesh_max", count=2, note_valid=False)
+            cnt = bm.getintlist("probe_count", (3, 3), note_valid=False)
+        except Exception:
+            return None
+        if len(cnt) == 1:
+            cnt = (cnt[0], cnt[0])
+        return {"rect": Rect(min(mn[0], mx[0]), min(mn[1], mx[1]),
+                             max(mn[0], mx[0]), max(mn[1], mx[1])),
+                "count": (cnt[0], cnt[1])}
+
+    # ---- red zone registration / enforcement -----------------------------
+    def add_zone(self, zone, config):
+        if zone.name in self.zones:
+            raise config.error("KRAP: duplicate red zone '%s'" % zone.name)
+        zone.apply_margin(self.margin)
+        self.zones[zone.name] = zone
+
+    def _zone_list(self):
+        return list(self.zones.values())
+
+    def _handle_connect(self):
+        self.toolhead = self.printer.lookup_object("toolhead")
+        kin = self.toolhead.get_kinematics()
+        orig = getattr(kin, "check_move", None)
+        if not callable(orig):
+            raise self.printer.config_error(
+                "KRAP: kinematics has no check_move(); this Klipper/Kalico"
+                " version is not supported")
+        if getattr(orig, "_krap_wrapped", False):
+            self.kin = kin
+            return
+
+        def krap_check_move(move):
+            self._check_move(move)
+            orig(move)
+
+        krap_check_move._krap_wrapped = True
+        # Instance attribute shadows the class method, so toolhead's
+        # self.kin.check_move(move) now goes through KRAP first.
+        kin.check_move = krap_check_move
+        self.kin = kin
+        logging.info("KRAP: red zone check installed on %s with %d zone(s)",
+                     type(kin).__name__, len(self.zones))
+
+    def _homed(self):
+        try:
+            st = self.kin.get_status(self.reactor.monotonic())
+            homed = st.get("homed_axes", "")
+        except Exception:
+            logging.exception("KRAP: could not read homed axes")
+            return True  # fail safe: enforce
+        return all(a in homed for a in self.require_homed)
+
+    def _check_move(self, move):
+        if not self.enabled or not self.zones:
+            return
+        zone = find_hit(self._zone_list(), move.start_pos, move.end_pos)
+        if zone is None:
+            return
+        # Positions are meaningless until the axes are homed; only pay for
+        # the homed check when a move actually hits a zone.
+        if not self._homed():
+            return
+        raise move.move_error("KRAP: move enters red zone '%s'" % zone.name)
+
+    # ---- cached plan for get_status (read by the KRAP page) --------------
+    def _refresh_plan(self):
+        try:
+            m, zones = self.machine, self._zone_list()
+            reach = self.planner.probe_reach()
+            mesh, _ = self.planner.plan_mesh(zones)
+            qgl = self.planner.plan_qgl(zones)
+            self.plan = {
+                "error": None,
+                "travel": m.travel.as_list(),
+                "bed": m.bed.as_list(),
+                "bed_defined": m.bed_defined,
+                "probe_offset": list(m.offset),
+                "probe_offset_source": m.offset_src,
+                "probe_inset": m.inset,
+                "scan_direction": m.direction,
+                "scan_overscan": m.overscan,
+                "scan_source": m.scan_src,
+                "probe_reach": reach.as_list(),
+                "full_mesh": mesh.as_list() if mesh else None,
+                "full_mesh_coverage": (round(mesh.area() / reach.area(), 4)
+                                       if mesh and reach.valid() else None),
+                "qgl_points": ([[round(x, 3), round(y, 3)] for x, y in qgl]
+                               if qgl else None),
+                "applied": dict(self.applied),
+                "full_mesh_mode": "single",
+                "full_mesh_scans": None,
+                "full_mesh_path": None,
+                "full_mesh_unreached": [],
+                "bed_mesh_override": self.mesh_base != "BED_MESH_CALIBRATE",
+                "qgl_corners": {
+                    "current": ([round(v, 2) for v in (
+                        self.qgl.gantry_corners[0][0],
+                        self.qgl.gantry_corners[1][0],
+                        self.qgl.gantry_corners[0][1],
+                        self.qgl.gantry_corners[1][1])]
+                        if self.qgl is not None else None),
+                    "applied": self.qgl_data.get("applied"),
+                    "corrections": len(self.qgl_data.get("transitions", [])),
+                },
+            }
+            cont = (self._plan_continuous(zones)
+                    if self.full_mesh == "continuous" else None)
+            if cont and any(not c for row in cont[3] for c in row):
+                grid, rows, path, reached = cont
+                n = sum(1 for row in reached for c in row if c)
+                xo, yo = m.offset
+                self.plan.update({
+                    "full_mesh_mode": "continuous",
+                    "full_mesh_path": [[round(x + xo, 3), round(y + yo, 3)]
+                                       for x, y in path],
+                    "full_mesh_rect": grid.rect.as_list(),
+                    "full_mesh_rows": [len(rows),
+                                       sorted({i1 - i0 + 1
+                                               for _j, i0, i1 in rows})],
+                    "full_mesh_coverage": round(
+                        n / float(grid.nx * grid.ny), 4),
+                    "full_mesh_unreached": [
+                        [round(grid.xs[i], 3), round(grid.ys[j], 3)]
+                        for j in range(grid.ny) for i in range(grid.nx)
+                        if not reached[j][i]],
+                })
+            elif self.full_mesh in ("continuous", "multi"):
+                planned = self._plan_multi(zones)
+                if planned and len(planned[1]) > 1:
+                    grid, scans, covered = planned
+                    n = sum(1 for row in covered for c in row if c)
+                    self.plan.update({
+                        "full_mesh_mode": "multi",
+                        "full_mesh_scans": [grid.rect_of(ix).as_list()
+                                            for ix in scans],
+                        "full_mesh_coverage": round(
+                            n / float(grid.nx * grid.ny), 4),
+                        "full_mesh_unreached": [
+                            [round(grid.xs[i], 3), round(grid.ys[j], 3)]
+                            for j in range(grid.ny) for i in range(grid.nx)
+                            if not covered[j][i]],
+                    })
+        except Exception as e:
+            logging.exception("KRAP: plan failed")
+            self.plan = {"error": str(e)}
+
+    # ---- status / commands -----------------------------------------------
+    def get_status(self, eventtime):
+        st = {
+            "enabled": self.enabled,
+            "margin": self.margin,
+            "zones": {n: z.get_status() for n, z in self.zones.items()},
+            "last_mesh": self.last_mesh,
+            "mesh_masks": self.mesh_masks,
+        }
+        st.update(self.plan)
+        return st
+
+    def _get_zone(self, gcmd):
+        name = gcmd.get("ZONE")
+        zone = self.zones.get(name)
+        if zone is None:
+            raise gcmd.error("KRAP: unknown red zone '%s'" % name)
+        return zone
+
+    cmd_KRAP_ZONES_help = "List KRAP red zones"
+
+    def cmd_KRAP_ZONES(self, gcmd):
+        lines = ["KRAP red zones: %s (margin %.2f mm)"
+                 % ("ENABLED" if self.enabled else "DISABLED", self.margin)]
+        if not self.zones:
+            lines.append("  (none configured)")
+        for z in self.zones.values():
+            lines.append("  %s [%s] %s" % (z.name, "on" if z.enabled
+                                            else "off", z.describe()))
+        gcmd.respond_info("\n".join(lines))
+
+    cmd_KRAP_SET_help = ("Enable/disable KRAP globally or one zone:"
+                         " KRAP_SET ENABLE=0|1 [ZONE=name]")
+
+    def cmd_KRAP_SET(self, gcmd):
+        enable = bool(gcmd.get_int("ENABLE", minval=0, maxval=1))
+        if gcmd.get("ZONE", None) is None:
+            self.enabled = enable
+            gcmd.respond_info("KRAP red zones %s"
+                              % ("enabled" if enable else "DISABLED"))
+        else:
+            zone = self._get_zone(gcmd)
+            zone.enabled = enable
+            gcmd.respond_info("KRAP red zone '%s' %s"
+                              % (zone.name, "enabled" if enable
+                                 else "DISABLED"))
+        self._refresh_plan()
+
+    cmd_KRAP_TEST_help = ("Check a move from the current position (or"
+                          " X0/Y0/Z0) to X/Y/Z against the red zones")
+
+    def cmd_KRAP_TEST(self, gcmd):
+        cur = self.printer.lookup_object("toolhead").get_position()
+        start = [gcmd.get_float(a.upper() + "0", cur[i])
+                 for i, a in enumerate(AXES)]
+        end = [gcmd.get_float(a.upper(), start[i])
+               for i, a in enumerate(AXES)]
+        zone = find_hit(self._zone_list(), start, end)
+        path = "(%.2f, %.2f, %.2f) -> (%.2f, %.2f, %.2f)" % (
+            tuple(start) + tuple(end))
+        if zone is None:
+            gcmd.respond_info("KRAP: clear %s" % path)
+        else:
+            gcmd.respond_info("KRAP: BLOCKED by '%s' %s" % (zone.name, path))
+
+    def _object_area(self, margin):
+        eo = self.printer.lookup_object("exclude_object", None)
+        if eo is None:
+            return None
+        objs = eo.get_status(self.reactor.monotonic()).get("objects", [])
+        pts = [pt for o in objs for pt in (o.get("polygon") or [])]
+        if not pts:
+            return None
+        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+        return Rect(min(xs) - margin, min(ys) - margin,
+                    max(xs) + margin, max(ys) + margin)
+
+    cmd_KRAP_MESH_help = ("BED_MESH_CALIBRATE over the largest area whose"
+                          " scan stays out of the red zones. ADAPTIVE=1"
+                          " limits it to the printed objects. Other"
+                          " parameters are passed through.")
+
+    def cmd_KRAP_MESH(self, gcmd):
+        self._run_mesh(gcmd)
+
+    @staticmethod
+    def _xy(gcmd, name):
+        raw = gcmd.get(name, None)
+        if raw is None:
+            return None
+        try:
+            x, y = [float(v) for v in raw.split(",")]
+        except ValueError:
+            raise gcmd.error("KRAP: %s must be X,Y" % name)
+        return x, y
+
+    def _beacon_scan(self, gcmd):
+        """True when this call will reach Beacon's own scan, whose ADAPTIVE
+        only ever shrinks the area it is given (safe to pass through)."""
+        try:
+            gc = self.gcode
+            handlers = getattr(gc, "ready_gcode_handlers", None) or {}
+            fn = handlers.get(self.mesh_base)
+            helper = handler_owner(fn)
+            if type(helper).__name__ != "BeaconMeshHelper":
+                return False
+            params = gcmd.get_command_parameters()
+            if "PROBE" in params:
+                return False
+            if params.get("METHOD", "beacon").lower() != "beacon":
+                return False
+            default = helper.beacon.default_probe_method
+            return params.get("PROBE_METHOD", default).lower() == "proximity"
+        except Exception:
+            return False
+
+    def _stock_adaptive_area(self, objects_area):
+        """Area Klipper's own mesher would use for ADAPTIVE: the objects
+        plus margin, limited only by the [bed_mesh] config limits."""
+        if self.mesh_cfg is None:
+            return None
+        return objects_area.intersect(self.mesh_cfg["rect"])
+
+    def _area_clear(self, rect, zones):
+        reach = self.planner.probe_reach()
+        if not rect.valid(1.0):
+            return False
+        if (rect.x0 < reach.x0 or rect.y0 < reach.y0
+                or rect.x1 > reach.x1 or rect.y1 > reach.y1):
+            return False
+        return not any(rect.overlaps(o)
+                       for o in self.planner.mesh_obstacles(zones))
+
+    def _scaled_count(self, rect):
+        """Probe count that keeps the configured point spacing (same rule
+        Beacon and Klipper use for adaptive meshes)."""
+        import math
+        if self.mesh_cfg is None:
+            return None
+        base, (cx, cy) = self.mesh_cfg["rect"], self.mesh_cfg["count"]
+        sx, sy = base.x1 - base.x0, base.y1 - base.y0
+        if sx <= 0 or sy <= 0:
+            return None
+        nx = int(math.ceil(cx * (rect.x1 - rect.x0) / sx))
+        ny = int(math.ceil(cy * (rect.y1 - rect.y0) / sy))
+        low = 4 if max(nx, ny) > 6 and min(nx, ny) < 4 else 3
+        return max(nx, low), max(ny, low)
+
+    # ---- multi-scan full mesh ---------------------------------------------
+    def _goto_safe(self, target, speed):
+        """Move the nozzle (XY only) to target along a route that avoids
+        the red zones: straight, or an L either way, or via the middle."""
+        th = self.printer.lookup_object("toolhead")
+        cur = th.get_position()
+        zones = self._zone_list()
+        start = (cur[0], cur[1])
+        reach = self.planner.probe_reach()
+        xo, yo = self.machine.offset
+        mid = ((reach.x0 + reach.x1) / 2. - xo, (reach.y0 + reach.y1) / 2. - yo)
+        routes = [[target], [(start[0], target[1]), target],
+                  [(target[0], start[1]), target], [mid, target]]
+        for route in routes:
+            pts = [start] + route
+            if not all(self.planner.nozzle_ok(zones, p) for p in route):
+                continue
+            if any(find_hit(zones, pts[k], pts[k + 1], 2)
+                   for k in range(len(pts) - 1)):
+                continue
+            for p in route:
+                th.manual_move([p[0], p[1], None], speed)
+            return
+        raise self.printer.command_error(
+            "KRAP: no clear route to the next mesh area")
+
+    def _mesh_counts(self, gcmd):
+        raw = gcmd.get("PROBE_COUNT", None)
+        if raw is not None:
+            v = [int(x) for x in raw.split(",")]
+            return (v[0], v[-1])
+        return None
+
+    def _plan_multi(self, zones, counts=None):
+        """(grid, scans, covered) for a full mesh, or None."""
+        if self.mesh_cfg is None:
+            return None
+        region = self.planner.probe_reach().intersect(self.mesh_cfg["rect"])
+        if not region.valid(1.0):
+            return None
+        counts = counts or self.mesh_cfg["count"]
+        if self.mesh_spacing:
+            counts = tuple(max(3, int(round(span / sp)) + 1) for span, sp in
+                           ((region.x1 - region.x0, self.mesh_spacing[0]),
+                            (region.y1 - region.y0, self.mesh_spacing[1])))
+        grid = Grid(region, counts[0], counts[1])
+        scans, covered = plan_cover(grid, self.planner.mesh_obstacles(zones),
+                                    self.max_scans)
+        return grid, scans, covered
+
+    def _plan_continuous(self, zones, counts=None):
+        """One serpentine scan whose rows are each as wide as the red zones
+        allow: narrow between the front motors, full width beyond them.
+        Returns (grid, rows, path, reached) or None. rows: [(j, i0, i1)],
+        path: nozzle XY points for Beacon to fly."""
+        if self.machine.direction != "x":
+            return None
+        planned = self._plan_multi(zones, counts)
+        if planned is None:
+            return None
+        grid = planned[0]
+        obstacles = self.planner.mesh_obstacles(zones)
+
+        def seg_clear(x0, x1, y):
+            r = Rect(x0, y, x1, y)
+            return not any(r.overlaps(o) for o in obstacles)
+        rows = []
+        for j, y in enumerate(grid.ys):
+            best, start = None, None
+            for i in range(grid.nx + 1):
+                ok = (i < grid.nx and seg_clear(grid.xs[i], grid.xs[i], y)
+                      and (start is None
+                           or seg_clear(grid.xs[i - 1], grid.xs[i], y)))
+                if ok and start is None:
+                    start = i
+                elif not ok and start is not None:
+                    if best is None or i - 1 - start > best[1] - best[0]:
+                        best = (start, i - 1)
+                    start = None
+                    if i < grid.nx and seg_clear(grid.xs[i], grid.xs[i], y):
+                        start = i
+            if best and best[1] - best[0] + 1 >= 3:
+                rows.append((j, best[0], best[1]))
+        if len(rows) < 3:
+            return None
+        xo, yo = self.machine.offset
+        os = self.machine.overscan
+        zl = [z for z in zones if z.enabled]
+        path, prev = [], None
+        for n, (j, i0, i1) in enumerate(rows):
+            y = grid.ys[j] - yo
+            a, b = grid.xs[i0] - xo - os, grid.xs[i1] - xo + os
+            start, end = ((a, y), (b, y)) if n % 2 == 0 else ((b, y), (a, y))
+            if prev is not None:
+                for route in ([start], [(prev[0], start[1]), start],
+                              [(start[0], prev[1]), start]):
+                    pts = [prev] + route
+                    if all(self.planner.nozzle_ok(zl, p) for p in route) \
+                            and not any(find_hit(zl, pts[k], pts[k + 1], 2)
+                                        for k in range(len(pts) - 1)):
+                        path.extend(route[:-1])
+                        break
+                else:
+                    return None
+            path.extend([start, end])
+            prev = end
+        reached = [[False] * grid.nx for _ in range(grid.ny)]
+        for j, i0, i1 in rows:
+            for i in range(i0, i1 + 1):
+                reached[j][i] = True
+        return grid, rows, path, reached
+
+    def _continuous_mesh(self, gcmd, zones):
+        """Full mesh in one Beacon scan along a custom path. Beacon's own
+        sampling, zero reference and matrix code do the work; KRAP swaps in
+        the path for this one call and slope-fills the points the path
+        can't reach. Returns False when that isn't possible here."""
+        bm = self.printer.lookup_object("bed_mesh", None)
+        if bm is None or not all(hasattr(bm, n) for n in (
+                "get_mesh", "set_mesh", "save_profile")):
+            return False
+        if not self._beacon_scan(gcmd):
+            return False
+        helper = handler_owner(
+            self.gcode.ready_gcode_handlers.get(self.mesh_base))
+        if not all(callable(getattr(helper, n, None))
+                   for n in ("_generate_path", "_generate_matrix")):
+            return False
+        planned = self._plan_continuous(zones, self._mesh_counts(gcmd))
+        if planned is None:
+            return False
+        grid, rows, path, reached = planned
+        n_reached = sum(1 for row in reached for c in row if c)
+        if n_reached == grid.nx * grid.ny:
+            return False             # nothing in the way: plain scan
+        params = gcmd.get_command_parameters()
+        profile = params.get("PROFILE", "default")
+        skip = ("PROFILE", "MESH_MIN", "MESH_MAX", "PROBE_COUNT", "ADAPTIVE",
+                "ADAPTIVE_MARGIN")
+        extra = " ".join("%s=%s" % kv for kv in params.items()
+                         if kv[0].upper() not in skip)
+        speed = gcmd.get_float("SPEED", 100., above=0.)
+        widths = sorted({i1 - i0 + 1 for _j, i0, i1 in rows})
+        gcmd.respond_info(
+            "KRAP: continuous mesh, %d rows (%s points wide), %d of %d points"
+            " on the path" % (len(rows), "/".join(map(str, widths)),
+                              n_reached, grid.nx * grid.ny))
+        orig_matrix = helper._generate_matrix
+
+        def gen_matrix(raw_clusters, mask):
+            matrix, faulty = orig_matrix(raw_clusters, mask)
+            # cells the path never visits are left uninitialised by Beacon;
+            # give them a finite stand-in, KRAP replaces them below
+            vals = sorted(float(matrix[(y, x)]) for (x, y) in raw_clusters
+                          if reached[y][x] and matrix[(y, x)] == matrix[(y, x)])
+            stand_in = vals[len(vals) // 2] if vals else 0.
+            for y in range(grid.ny):
+                for x in range(grid.nx):
+                    if not reached[y][x] and (x, y) not in raw_clusters:
+                        matrix[(y, x)] = stand_in
+            return matrix, faulty
+        helper._generate_path = lambda: list(path)
+        helper._generate_matrix = gen_matrix
+        try:
+            self._goto_safe(path[0], speed)
+            cmd = ("%s %s PROBE_COUNT=%d,%d PROFILE=%s"
+                   % (self.mesh_base, grid.mesh_args(grid.rect), grid.nx,
+                      grid.ny, profile))
+            if extra:
+                cmd += " " + extra
+            self.gcode.run_script_from_command(cmd)
+        finally:
+            for n in ("_generate_path", "_generate_matrix"):
+                helper.__dict__.pop(n, None)
+        zm = bm.get_mesh()
+        mp = zm.get_mesh_params() if zm is not None else None
+        if (mp is None or mp["x_count"] != grid.nx or mp["y_count"] != grid.ny):
+            raise self.printer.command_error(
+                "KRAP: continuous mesh result not in the expected form")
+        matrix = [list(r) for r in zm.get_probed_matrix()]
+        filled = slope_fill(matrix, reached)
+        mp = dict(mp)
+        try:
+            mesh = type(zm)(mp, profile)
+        except TypeError:
+            mesh = type(zm)(mp)
+        mesh.build_mesh(matrix)
+        bm.set_mesh(mesh)
+        bm.save_profile(profile)
+        self._remember_mask(bm, profile, reached)
+        self.last_mesh = {
+            "rect": grid.rect.as_list(), "requested": grid.rect.as_list(),
+            "adaptive": False, "adaptive_mode": None,
+            "path": [[round(x + self.machine.offset[0], 3),
+                      round(y + self.machine.offset[1], 3)] for x, y in path],
+            "filled": filled,
+            "filled_points": [[round(grid.xs[i], 3), round(grid.ys[j], 3)]
+                              for j in range(grid.ny) for i in range(grid.nx)
+                              if not reached[j][i]],
+        }
+        gcmd.respond_info("KRAP: %d points filled by slope; saved as '%s'"
+                          % (filled, profile))
+        return True
+
+    # ---- rapid_scan adapter (Klipper / Kalico native bed mesh) ----------
+    def plan_rapid(self, points, zref, zones):
+        """Serpentine rapid-scan path over an arbitrary bed_mesh point list
+        (mesh coordinates), reading only points the probe can reach.
+        Returns {"path": [((x, y), read)], "order": [index or "Z"],
+        "reached": set(index)} or None."""
+        xo, yo = self.machine.offset
+        ovs = self.machine.overscan
+        obstacles = self.planner.mesh_obstacles(zones)
+        zl = [z for z in zones if z.enabled]
+
+        def noz(p):
+            return (p[0] - xo, p[1] - yo)
+
+        def seg_clear(a, b):
+            r = Rect(min(a[0], b[0]), min(a[1], b[1]),
+                     max(a[0], b[0]), max(a[1], b[1]))
+            return not any(r.overlaps(o) for o in obstacles)
+
+        def move_clear(a, b):
+            na, nb = noz(a), noz(b)
+            return (self.planner.nozzle_ok(zl, nb)
+                    and not find_hit(zl, na, nb, 2))
+        rows = {}
+        for idx, (x, y) in enumerate(points):
+            rows.setdefault(round(y, 3), []).append((x, y, idx))
+        kept = []
+        for y in sorted(rows):
+            row = sorted(rows[y])
+            best, cur = None, []
+            for k, (x, yy, idx) in enumerate(row):
+                ok = seg_clear((x, yy), (x, yy))
+                if ok and cur and not seg_clear(
+                        (cur[-1][0], cur[-1][1]), (x, yy)):
+                    ok_cont = False
+                else:
+                    ok_cont = True
+                if ok and ok_cont:
+                    cur.append((x, yy, idx))
+                else:
+                    if cur and (best is None or len(cur) > len(best)):
+                        best = cur
+                    cur = [(x, yy, idx)] if ok else []
+            if cur and (best is None or len(cur) > len(best)):
+                best = cur
+            if best:
+                kept.append(best)
+        if not kept:
+            return None
+        path, order, reached, prev = [], [], set(), None
+
+        def route(a, b):
+            for r in ([b], [(a[0], b[1]), b], [(b[0], a[1]), b]):
+                pts = [a] + r
+                if all(move_clear(pts[k], pts[k + 1])
+                       for k in range(len(pts) - 1)):
+                    return r
+            return None
+        for n, row in enumerate(kept):
+            pts = row if n % 2 == 0 else list(reversed(row))
+            first, last = (pts[0][0], pts[0][1]), (pts[-1][0], pts[-1][1])
+            step = 1. if pts[-1][0] >= pts[0][0] else -1.
+            lead = (first[0] - step * ovs, first[1]) if ovs else first
+            if ovs and not (seg_clear(lead, first) and move_clear(lead, first)):
+                lead = first
+            if prev is None:
+                path.append((lead, False))
+            else:
+                r = route(prev, lead)
+                if r is None:
+                    return None
+                path.extend((p, False) for p in r)
+            # read the first point (a zero-length move when there is no
+            # lead-in, exactly like the stock path generators do)
+            path.append((first, True))
+            order.append(pts[0][2])
+            reached.add(pts[0][2])
+            for x, y, idx in pts[1:]:
+                path.append(((x, y), True))
+                order.append(idx)
+                reached.add(idx)
+            prev = last
+            tail = (last[0] + step * ovs, last[1]) if ovs else last
+            if ovs and seg_clear(last, tail) and move_clear(last, tail):
+                path.append((tail, False))
+                prev = tail
+        if zref is not None:
+            if not self.planner.nozzle_ok(zl, noz(zref)):
+                return None
+            r = route(prev, tuple(zref))
+            if r is None:
+                return None
+            path.extend((p, False) for p in r[:-1])
+            path.append((tuple(zref), True))
+            order.append("Z")
+        return {"path": path, "order": order, "reached": reached}
+
+    def _rapid_backend(self, bm):
+        bmc = getattr(bm, "bmc", None)
+        h = getattr(bmc, "probe_helper", None)
+        if h is not None and callable(getattr(h, "_generate_rapid_path",
+                                               None)) \
+                and hasattr(h, "finalize_callback") \
+                and hasattr(h, "probe_points"):
+            return "kalico", bmc, h
+        pm = getattr(bmc, "probe_mgr", None)
+        rsh = getattr(pm, "rapid_scan_helper", None)
+        if pm is not None and rsh is not None and all(
+                hasattr(pm, n) for n in ("iter_rapid_path", "get_base_points",
+                                         "get_zero_ref_mode", "substitutes")) \
+                and hasattr(rsh, "finalize_callback"):
+            return "klipper", bmc, pm
+        return None
+
+    def _rapid_mesh(self, gcmd, zones):
+        """Full-bed METHOD=rapid_scan on Klipper/Kalico's own bed mesh: KRAP
+        supplies the scan path (reachable points only, routed around the
+        red zones) and fills the rest. Returns False to fall back."""
+        bm = self.printer.lookup_object("bed_mesh", None)
+        if bm is None or not all(hasattr(bm, n) for n in (
+                "get_mesh", "set_mesh", "save_profile")):
+            return False
+        backend = self._rapid_backend(bm)
+        if backend is None:
+            return False
+        kind, bmc, obj = backend
+        # only take over if bed mesh will really run a rapid scan; otherwise
+        # it would probe the full grid point by point (into the red zones)
+        pprobe = self.printer.lookup_object("probe", None)
+        if pprobe is None:
+            return False
+        if kind == "klipper":
+            try:
+                name = pprobe.get_status(None).get("name", "")
+            except Exception:
+                return False
+            if not name.startswith("probe_eddy_current"):
+                return False
+        elif not hasattr(getattr(pprobe, "mcu_probe", None),
+                         "begin_collect_distance"):
+            return False
+        planned = self._plan_multi(zones, self._mesh_counts(gcmd))
+        if planned is None:
+            return False
+        grid = planned[0]
+        # dry run on the grid bed_mesh will generate
+        pts = [(x, y) for y in grid.ys for x in grid.xs]
+        plan = self.plan_rapid(pts, None, zones)
+        if plan is None or len(plan["reached"]) == len(pts):
+            return False
+        params = gcmd.get_command_parameters()
+        profile = params.get("PROFILE", "default")
+        skip = ("PROFILE", "MESH_MIN", "MESH_MAX", "PROBE_COUNT", "ADAPTIVE",
+                "ADAPTIVE_MARGIN")
+        extra = " ".join("%s=%s" % kv for kv in params.items()
+                         if kv[0].upper() not in skip)
+        state = {"used": False, "plan": None, "points": None}
+        zones_now = zones
+
+        def is_probe_mode(mode):
+            return getattr(mode, "name", str(mode)).upper().endswith("PROBE")
+
+        restore = []
+        if kind == "kalico":
+            helper = obj
+            orig_gen = helper._generate_rapid_path
+            orig_fin = helper.finalize_callback
+
+            def gen():
+                if getattr(bmc, "substituted_indices", None) or \
+                        getattr(bmc, "radius", None) is not None:
+                    return orig_gen()
+                allpts = [tuple(p[:2]) for p in helper.probe_points]
+                zref = allpts.pop() if is_probe_mode(
+                    getattr(bmc, "zero_reference_mode", None)) else None
+                p = self.plan_rapid(allpts, zref, zones_now)
+                if p is None:
+                    raise self.printer.command_error(
+                        "KRAP: no clear rapid scan path for this mesh")
+                state.update(used=True, plan=p, points=allpts, zref=zref)
+                xo, yo = helper.probe_offsets[:2]
+                return [((x - xo, y - yo), cap) for (x, y), cap in p["path"]]
+
+            def fin(offsets, results):
+                if not state["used"]:
+                    return orig_fin(offsets, results)
+                xo, yo = offsets[:2]
+                got = {(round(r[0] + xo, 2), round(r[1] + yo, 2)): r
+                       for r in results}
+                zs = sorted(r[2] for r in results)
+                med = zs[len(zs) // 2]
+                full = []
+                for (x, y) in state["points"]:
+                    r = got.get((round(x, 2), round(y, 2)))
+                    full.append(list(r) if r is not None
+                                else [x - xo, y - yo, med])
+                if state["zref"] is not None:
+                    zx, zy = state["zref"]
+                    r = got.get((round(zx, 2), round(zy, 2)))
+                    if r is None:
+                        raise self.printer.command_error(
+                            "KRAP: zero reference was not probed")
+                    full.append(list(r))
+                return orig_fin(offsets, full)
+            helper._generate_rapid_path = gen
+            helper.finalize_callback = fin
+            restore = [lambda: helper.__dict__.pop("_generate_rapid_path",
+                                                    None),
+                       lambda: setattr(helper, "finalize_callback", orig_fin)]
+        else:
+            pm = obj
+            rsh = pm.rapid_scan_helper
+            orig_iter = pm.iter_rapid_path
+            orig_fin = rsh.finalize_callback
+
+            def it():
+                if pm.substitutes or getattr(pm, "is_round", False):
+                    for v in orig_iter():
+                        yield v
+                    return
+                base = [tuple(p[:2]) for p in pm.get_base_points()]
+                zref = (tuple(pm.zero_ref_pos[:2])
+                        if is_probe_mode(pm.get_zero_ref_mode()) else None)
+                p = self.plan_rapid(base, zref, zones_now)
+                if p is None:
+                    raise self.printer.command_error(
+                        "KRAP: no clear rapid scan path for this mesh")
+                state.update(used=True, plan=p, points=base, zref=zref)
+                for v in p["path"]:
+                    yield v
+
+            def fin(results):
+                if not state["used"]:
+                    return orig_fin(results)
+                order = state["plan"]["order"]
+                results = list(results)
+                if len(results) != len(order):
+                    raise self.printer.command_error(
+                        "KRAP: rapid scan returned %d results for %d points"
+                        % (len(results), len(order)))
+                got, zres = {}, None
+                for idx, r in zip(order, results):
+                    if idx == "Z":
+                        zres = r
+                    else:
+                        got[idx] = r
+                zs = sorted(r.bed_z for r in got.values())
+                med = zs[len(zs) // 2]
+                r0 = results[0]
+                full = []
+                for i, (x, y) in enumerate(state["points"]):
+                    r = got.get(i)
+                    if r is None:
+                        r = r0._replace(bed_x=x, bed_y=y, bed_z=med)
+                    full.append(r)
+                if zres is not None:
+                    full.append(zres)
+                return orig_fin(full)
+            pm.iter_rapid_path = it
+            rsh.finalize_callback = fin
+            restore = [lambda: pm.__dict__.pop("iter_rapid_path", None),
+                       lambda: setattr(rsh, "finalize_callback", orig_fin)]
+        gcmd.respond_info(
+            "KRAP: rapid scan around the red zones, %d of %d points on the"
+            " path" % (len(plan["reached"]), len(pts)))
+        try:
+            # both rapid scans fly straight to their first point; get there
+            # along a zone-safe route first
+            sx, sy = plan["path"][0][0]
+            xo, yo = self.machine.offset
+            self._goto_safe((sx - xo, sy - yo),
+                            gcmd.get_float("SPEED", 100., above=0.))
+            cmd = ("%s %s PROBE_COUNT=%d,%d PROFILE=%s"
+                   % (self.mesh_base, grid.mesh_args(grid.rect), grid.nx,
+                      grid.ny, profile))
+            if extra:
+                cmd += " " + extra
+            self.gcode.run_script_from_command(cmd)
+        finally:
+            for f in restore:
+                f()
+        if not state["used"]:
+            gcmd.respond_info("KRAP: bed mesh did not use rapid scan; mesh"
+                              " left as Klipper made it")
+            return True
+        return self._fill_after(bm, profile, state["points"],
+                                state["plan"]["reached"], gcmd)
+
+    def _fill_after(self, bm, profile, points, reached, gcmd):
+        """Slope-fill the placeholder points of the mesh bed_mesh just
+        built, then apply and save it."""
+        zm = bm.get_mesh()
+        mp = dict(zm.get_mesh_params())
+        matrix = [list(r) for r in zm.get_probed_matrix()]
+        xs = sorted({round(p[0], 3) for p in points})
+        ys = sorted({round(p[1], 3) for p in points})
+        if len(matrix) != len(ys) or len(matrix[0]) != len(xs):
+            raise self.printer.command_error(
+                "KRAP: mesh size doesn't match the scanned points")
+        measured = [[False] * len(xs) for _ in ys]
+        for i, (x, y) in enumerate(points):
+            if i in reached:
+                measured[ys.index(round(y, 3))][xs.index(round(x, 3))] = True
+        filled = slope_fill(matrix, measured)
+        try:
+            mesh = type(zm)(mp, profile)
+        except TypeError:
+            mesh = type(zm)(mp)
+        mesh.build_mesh(matrix)
+        bm.set_mesh(mesh)
+        bm.save_profile(profile)
+        self._remember_mask(bm, profile, measured)
+        xo, yo = self.machine.offset
+        self.last_mesh = {
+            "rect": [xs[0], ys[0], xs[-1], ys[-1]],
+            "requested": [xs[0], ys[0], xs[-1], ys[-1]],
+            "adaptive": False, "adaptive_mode": None, "filled": filled,
+            "filled_points": [[xs[i], ys[j]] for j in range(len(ys))
+                              for i in range(len(xs)) if not measured[j][i]],
+        }
+        gcmd.respond_info("KRAP: %d points filled by slope; saved as '%s'"
+                          % (filled, profile))
+        return True
+
+    def _multi_mesh(self, gcmd, zones):
+        """Full mesh from several Beacon/Klipper scans, stitched onto one
+        grid. Returns False (and does nothing) when one scan is enough or
+        the bed mesh interface isn't what KRAP expects."""
+        bm = self.printer.lookup_object("bed_mesh", None)
+        if bm is None or self.mesh_cfg is None or not all(
+                hasattr(bm, n) for n in ("get_mesh", "set_mesh",
+                                         "save_profile")):
+            return False
+        counts = self._mesh_counts(gcmd)
+        if counts is not None and self.mesh_spacing:
+            saved, self.mesh_spacing = self.mesh_spacing, None
+            planned = self._plan_multi(zones, counts)
+            self.mesh_spacing = saved
+        else:
+            planned = self._plan_multi(zones, counts)
+        if planned is None:
+            return False
+        grid, scans, covered = planned
+        region = grid.rect
+        if len(scans) <= 1:
+            return False
+        params = gcmd.get_command_parameters()
+        profile = params.get("PROFILE", "default")
+        skip = ("PROFILE", "MESH_MIN", "MESH_MAX", "PROBE_COUNT", "ADAPTIVE",
+                "ADAPTIVE_MARGIN")
+        extra = " ".join("%s=%s" % kv for kv in params.items()
+                         if kv[0].upper() not in skip)
+        speed = gcmd.get_float("SPEED", 100., above=0.)
+        xo, yo = self.machine.offset
+        npts = sum(1 for row in covered for c in row if c)
+        gcmd.respond_info(
+            "KRAP: full mesh in %d scans covering %d of %d points"
+            % (len(scans), npts, grid.nx * grid.ny))
+        parts, temp, template = [], [], None
+        try:
+            for k, ix in enumerate(scans):
+                r = grid.rect_of(ix)
+                cnt = (ix[1] - ix[0] + 1, ix[3] - ix[2] + 1)
+                name = profile if k == 0 else "krap_part_%d" % k
+                if k:
+                    temp.append(name)
+                gcmd.respond_info(
+                    "KRAP: scan %d/%d %s (%dx%d)"
+                    % (k + 1, len(scans), r.fmt(), cnt[0], cnt[1]))
+                self._goto_safe(((r.x0 + r.x1) / 2. - xo,
+                                 (r.y0 + r.y1) / 2. - yo), speed)
+                cmd = ("%s %s PROBE_COUNT=%d,%d PROFILE=%s"
+                       % (self.mesh_base, grid.mesh_args(r),
+                          cnt[0], cnt[1], name))
+                if extra:
+                    cmd += " " + extra
+                self.gcode.run_script_from_command(cmd)
+                zm = bm.get_mesh()
+                ok = zm is not None and all(
+                    hasattr(zm, n) for n in ("get_probed_matrix",
+                                             "get_mesh_params"))
+                if ok:
+                    mp = zm.get_mesh_params()
+                    m = zm.get_probed_matrix()
+                    ok = (mp["x_count"] == cnt[0] and mp["y_count"] == cnt[1]
+                          and abs(mp["min_x"] - r.x0) < 0.05
+                          and abs(mp["max_y"] - r.y1) < 0.05 + grid.PAD
+                          and len(m) == cnt[1] and len(m[0]) == cnt[0])
+                if not ok:
+                    if k == 0:
+                        gcmd.respond_info(
+                            "KRAP: bed mesh result not in the expected form;"
+                            " keeping the single largest scan")
+                        return True
+                    raise self.printer.command_error(
+                        "KRAP: scan %d result not in the expected form"
+                        % (k + 1))
+                if template is None:
+                    template = (type(zm), dict(mp))
+                parts.append({(ix[0] + i, ix[2] + j): m[j][i]
+                              for j in range(cnt[1]) for i in range(cnt[0])})
+            # stitch: level each later scan to what's already there
+            values, offsets = dict(parts[0]), []
+            for part in parts[1:]:
+                shared = [p for p in part if p in values]
+                off = 0.
+                if shared:
+                    d = sorted(values[p] - part[p] for p in shared)
+                    off = d[len(d) // 2]
+                offsets.append((off, len(shared)))
+                for p, v in part.items():
+                    v += off
+                    values[p] = (values[p] + v) / 2. if p in values else v
+            matrix = [[values.get((i, j), 0.) for i in range(grid.nx)]
+                      for j in range(grid.ny)]
+            measured = [[(i, j) in values for i in range(grid.nx)]
+                        for j in range(grid.ny)]
+            filled = slope_fill(matrix, measured)
+            cls, mp = template
+            mp.update({"min_x": region.x0, "max_x": region.x1,
+                       "min_y": region.y0, "max_y": region.y1,
+                       "x_count": grid.nx, "y_count": grid.ny})
+            try:
+                mesh = cls(mp, profile)
+            except TypeError:
+                mesh = cls(mp)
+            mesh.build_mesh(matrix)
+            bm.set_mesh(mesh)
+            bm.save_profile(profile)
+            self._remember_mask(bm, profile, measured)
+        except Exception as e:
+            if parts:
+                # put back the first (largest) scan so a usable mesh is active
+                try:
+                    self.gcode.run_script_from_command(
+                        "BED_MESH_PROFILE LOAD=%s" % (profile,))
+                except Exception:
+                    pass
+            if isinstance(e, self.printer.command_error):
+                raise
+            raise self.printer.command_error(
+                "KRAP: stitching the mesh failed (%s); the first scan is"
+                " loaded as '%s'" % (e, profile))
+        finally:
+            for name in temp:
+                try:
+                    self.gcode.run_script_from_command(
+                        "BED_MESH_PROFILE REMOVE=%s" % (name,))
+                except Exception:
+                    logging.exception("KRAP: could not remove %s", name)
+        self.last_mesh = {
+            "rect": region.as_list(), "requested": region.as_list(),
+            "adaptive": False, "adaptive_mode": None,
+            "scans": [grid.rect_of(ix).as_list() for ix in scans],
+            "filled": filled,
+            "filled_points": [[round(grid.xs[i], 3), round(grid.ys[j], 3)]
+                              for j in range(grid.ny) for i in range(grid.nx)
+                              if not measured[j][i]],
+            "stitch_offsets": [round(o, 4) for o, _n in offsets],
+        }
+        gcmd.respond_info(
+            "KRAP: mesh stitched from %d scans (level offset %s), %d"
+            " points filled by slope; saved as '%s'"
+            % (len(scans), ", ".join("%+.4f mm over %d shared pts" % o
+                                      for o in offsets) or "none",
+               filled, profile))
+        return True
+
+    def _passthrough(self, gcmd):
+        params = gcmd.get_command_parameters()
+        cmd = self.mesh_base
+        if params:
+            cmd += " " + " ".join("%s=%s" % kv for kv in params.items())
+        self.gcode.run_script_from_command(cmd)
+
+    def _run_mesh(self, gcmd):
+        params = gcmd.get_command_parameters()
+        # round beds and a disabled KRAP go through untouched
+        if not self.enabled or "MESH_RADIUS" in params:
+            return self._passthrough(gcmd)
+        adaptive = gcmd.get_int("ADAPTIVE", 0)
+        margin = gcmd.get_float("ADAPTIVE_MARGIN", self.adaptive_margin,
+                                minval=0.)
+        zones = self._zone_list()
+        area = None
+        mmin, mmax = self._xy(gcmd, "MESH_MIN"), self._xy(gcmd, "MESH_MAX")
+        if mmin or mmax:
+            reach = self.planner.probe_reach()
+            mmin = mmin or (reach.x0, reach.y0)
+            mmax = mmax or (reach.x1, reach.y1)
+            area = Rect(min(mmin[0], mmax[0]), min(mmin[1], mmax[1]),
+                        max(mmin[0], mmax[0]), max(mmin[1], mmax[1]))
+        adaptive_used = False
+        objects_area = None
+        if adaptive:
+            objects = self._object_area(margin)
+            if objects is None:
+                gcmd.respond_info("KRAP: no objects defined, meshing the"
+                                  " full reachable bed")
+            else:
+                area = objects if area is None else area.intersect(objects)
+                adaptive_used = True
+                objects_area = objects
+        if (area is None and not adaptive_used
+                and self.full_mesh in ("continuous", "multi")
+                and "PROBE_METHOD" not in params):
+            if self.full_mesh == "continuous" and \
+                    self._continuous_mesh(gcmd, zones):
+                return
+            if self.full_mesh == "continuous" and \
+                    params.get("METHOD", "").lower() == "rapid_scan" and \
+                    self._rapid_mesh(gcmd, zones):
+                return
+            if self._multi_mesh(gcmd, zones):
+                return
+        mesh, region = self.planner.plan_mesh(zones, area)
+        if mesh is None and area is not None:
+            gcmd.respond_info("KRAP: requested area is outside the reachable"
+                              " bed, meshing the full reachable bed")
+            area, adaptive_used = None, False
+            mesh, region = self.planner.plan_mesh(zones)
+        if mesh is None:
+            raise gcmd.error("KRAP: no mesh area clears the red zones")
+        skip = ("ADAPTIVE", "ADAPTIVE_MARGIN", "MESH_MIN", "MESH_MAX")
+        extra = ["%s=%s" % (k, v) for k, v in params.items()
+                 if k.upper() not in skip]
+        # Adaptive: let the mesher do its own adaptive handling (keeps point
+        # spacing, doesn't save over a profile) whenever that is safe.
+        mode = None
+        explicit_area = bool(self._xy(gcmd, "MESH_MIN")
+                             or self._xy(gcmd, "MESH_MAX"))
+        if adaptive_used:
+            stock = self._stock_adaptive_area(objects_area)
+            if self._beacon_scan(gcmd):
+                mode = "beacon"      # Beacon only shrinks inside our area
+            elif (not explicit_area and stock is not None
+                  and self._area_clear(stock, zones)):
+                mode = "stock"       # Klipper's own area is already safe
+            else:
+                mode = "krap"
+        if mode in ("beacon", "stock"):
+            extra += ["ADAPTIVE=1", "ADAPTIVE_MARGIN=%s" % (margin,)]
+        elif mode == "krap":
+            if "PROBE_COUNT" not in params and not self.mesh_spacing:
+                cnt = self._scaled_count(mesh)
+                if cnt:
+                    extra.append("PROBE_COUNT=%d,%d" % cnt)
+            if "PROFILE" not in params:
+                # Klipper only skips saving when it does ADAPTIVE itself;
+                # keep this mesh away from the default profile.
+                extra.append("PROFILE=krap_adaptive")
+        if self.mesh_spacing and "PROBE_COUNT" not in params and \
+                mode not in ("beacon", "stock"):
+            cnt = [max(3, int(round(span / sp)) + 1) for span, sp in
+                   ((mesh.x1 - mesh.x0, self.mesh_spacing[0]),
+                    (mesh.y1 - mesh.y0, self.mesh_spacing[1]))]
+            extra.append("PROBE_COUNT=%d,%d" % tuple(cnt))
+        if region.area() - mesh.area() > 0.5:
+            gcmd.respond_info(
+                "KRAP: mesh %s (%.0f%% of the requested area; the rest"
+                " would put the scan path in a red zone)"
+                % (mesh.fmt(), 100. * mesh.area() / region.area()))
+        else:
+            gcmd.respond_info("KRAP: mesh %s" % mesh.fmt())
+        self.last_mesh = {"rect": mesh.as_list(),
+                          "requested": region.as_list(),
+                          "adaptive": adaptive_used,
+                          "adaptive_mode": mode}
+        cmd = "%s MESH_MIN=%.2f,%.2f MESH_MAX=%.2f,%.2f" % (
+            self.mesh_base, mesh.x0, mesh.y0, mesh.x1, mesh.y1)
+        if extra:
+            cmd += " " + " ".join(extra)
+        self.gcode.run_script_from_command(cmd)
+
+    cmd_KRAP_QGL_LOG_help = ("Show recent QGL runs logged by KRAP (needs"
+                             " qgl_log: True) and check each Z motor for"
+                             " direction-dependent error. COUNT=n")
+
+    def cmd_KRAP_QGL_LOG(self, gcmd):
+        count = gcmd.get_int("COUNT", 10, minval=1, maxval=100)
+        runs = self.qgl_data.get("runs", [])
+        out = ["KRAP QGL log (%s)" % ("logging on" if self.qgl_log else
+               "logging off: set qgl_log: True in [krap] to record runs")]
+        if not runs:
+            out.append("  no runs logged yet")
+        names = ("z", "z1", "z2", "z3")
+        for r in runs[-count:]:
+            ps = r["passes"]
+            line = "  %s  %d pass%s  %s" % (
+                r.get("time", "?"), len(ps), "" if len(ps) == 1 else "es",
+                " > ".join("%.4f" % p["range"] for p in ps))
+            if len(ps) > 1:
+                # where the leftover sits after the first correction
+                z = ps[1]["z"]
+                m = sum(z) / 4.
+                k = max(range(4), key=lambda i: abs(z[i] - m))
+                line += "  (after 1st: worst at %s)" % self._corner_name(
+                    ps[1]["pts"], k)
+            if r.get("result") not in (None, "done"):
+                line += "  " + r["result"]
+            out.append(line)
+        if runs:
+            n = [len(r["passes"]) for r in runs]
+            out.append("  %d runs logged, average %.1f passes"
+                       % (len(runs), sum(n) / float(len(n))))
+        tr = self.qgl_data.get("transitions", [])
+        cur = self._qgl_fit()[1]
+        fit = trusted_fit(tr, cur)
+        c = fit[0] if fit else cur
+        d = direction_offsets(tr, c)
+        if d is None:
+            out.append("  motor check: not enough data yet (each motor needs"
+                       " downward corrections on record)")
+        else:
+            b, sd, cnt = d
+            out.append("  extra travel on downward moves (mm, from %d"
+                       " corrections):" % len(tr))
+            flagged = []
+            for i in range(4):
+                sig = abs(b[i]) / sd[i] if sd[i] > 0 else 0.0
+                mark = ""
+                if sig >= 3 and abs(b[i]) >= 0.005:
+                    mark = "  <-- consistent"
+                    flagged.append(names[i])
+                out.append("    stepper_%s  %+.4f +/- %.4f  (%d down moves)%s"
+                           % (names[i], b[i], sd[i], cnt[i], mark))
+            if flagged:
+                out.append("  %s moves a fixed amount more/less than asked"
+                           " when going down: check that Z drive for slack"
+                           " (belt tension, pulley set screw)"
+                           % ", ".join("stepper_" + f for f in flagged))
+        gcmd.respond_info("\n".join(out))
+
+    @staticmethod
+    def _corner_name(pts, k):
+        xs = sorted(p[0] for p in pts)
+        ys = sorted(p[1] for p in pts)
+        x, y = pts[k]
+        return "%s-%s" % ("back" if y > (ys[0] + ys[-1]) / 2. else "front",
+                          "right" if x > (xs[0] + xs[-1]) / 2. else "left")
+
+    cmd_KRAP_QGL_CORNERS_help = ("Fit the QGL gantry corners (Z pivot points)"
+                                 " from recorded QGL passes. APPLY=1 uses"
+                                 " them, RESET=1 clears the data")
+
+    def _qgl_fit(self):
+        tr = self.qgl_data.get("transitions", [])
+        if self.qgl is not None:
+            gc = self.qgl.gantry_corners
+            start = (gc[0][0], gc[1][0], gc[0][1], gc[1][1])
+        else:
+            pts = [p for t in tr for p in t["pts"]] or [[0, 0], [300, 300]]
+            xs = [p[0] for p in pts]
+            ys = [p[1] for p in pts]
+            start = (min(xs) - 50, max(xs) + 50, min(ys) - 50, max(ys) + 50)
+        if len(tr) < 3:
+            return None, start
+        return fit_gantry_corners(tr, start), start
+
+    def cmd_KRAP_QGL_CORNERS(self, gcmd):
+        if gcmd.get_int("RESET", 0):
+            self.qgl_data = {"transitions": [], "runs": [],
+                             "applied": self.qgl_data.get("applied")}
+            self._qgl_save()
+            gcmd.respond_info("KRAP: QGL data cleared")
+            return
+        tr = self.qgl_data.get("transitions", [])
+        big = [t for t in tr if t.get("range", 0) >= 0.1]
+        res, cur = self._qgl_fit()
+        out = ["KRAP QGL gantry corners",
+               "  data: %d corrections (%d from tilts of 0.1 mm or more),"
+               " %d QGL runs" % (len(tr), len(big),
+                                 len({t.get("run") for t in tr}))]
+        out.append("  current: %.1f,%.1f  %.1f,%.1f"
+                   % (cur[0], cur[2], cur[1], cur[3]))
+        if res is None:
+            out.append("  not enough data yet: run QGL a few times, ideally"
+                       " starting from a tilted gantry" +
+                       ("" if self.qgl_log else
+                        " (QGL logging is off: set qgl_log: True in [krap]"
+                        " first)"))
+            gcmd.respond_info("\n".join(out))
+            return
+        c, sd, rms = res
+        out.append("  fitted:  %.1f,%.1f  %.1f,%.1f   (+/- %.1f %.1f %.1f %.1f"
+                   " mm, misfit %.4f mm)" % (c[0], c[2], c[1], c[3],
+                                              sd[0], sd[2], sd[1], sd[3], rms))
+        # how much the first correction would leave, judged by the fit
+        # each run's first pass, corrected once with the current and the
+        # fitted corners, with the fitted geometry standing in for the gantry
+        firsts = {}
+        for t in tr:
+            if "z" in t and (t.get("run") not in firsts or
+                             t["range"] > firsts[t.get("run")]["range"]):
+                firsts[t.get("run")] = t
+        cur_left, fit_left = [], []
+        for t in firsts.values():
+            pts, z0 = t["pts"], t["z"]
+            W = qgl_weights(pts, c)
+            for corners, sink in ((cur, cur_left), (c, fit_left)):
+                a = qgl_adjust(pts, z0, corners)
+                z1 = [z0[k] + sum(W[k][i] * a[i] for i in range(4))
+                      for k in range(4)]
+                sink.append(max(z1) - min(z1))
+        if cur_left:
+            out.append("  leftover after the first correction (avg over %d"
+                       " runs): current %.4f mm -> fitted %.4f mm"
+                       % (len(cur_left), sum(cur_left) / len(cur_left),
+                          sum(fit_left) / len(fit_left)))
+        good = trusted_fit(tr, cur) is not None
+        if not good:
+            out.append("  fit not trusted yet (needs 3+ corrections from"
+                       " tilts of 0.1 mm or more, and +/- under 10 mm)")
+        if gcmd.get_int("APPLY", 0):
+            if not good:
+                raise gcmd.error("\n".join(out + ["KRAP: not applied"]))
+            if self.qgl is not None:
+                self.qgl.gantry_corners = [[c[0], c[2]], [c[1], c[3]]]
+            self.qgl_data["applied"] = [round(v, 2) for v in c]
+            self._qgl_save()
+            out.append("  APPLIED for this session and saved. To keep it after"
+                       " a restart set [quad_gantry_level] gantry_corners:"
+                       " krap (or paste the numbers above).")
+            if "quad_gantry_level.gantry_corners" in self.applied or \
+                    getattr(self, "qgl_source", None):
+                out[-1] = ("  APPLIED and saved; gantry_corners: krap will"
+                           " use it after every restart")
+        gcmd.respond_info("\n".join(out))
+
+    cmd_KRAP_CALC_help = ("Show the KRAP plan: probe reach, mesh, QGL points"
+                          " and which placeholders were filled")
+
+    def cmd_KRAP_CALC(self, gcmd):
+        self._refresh_plan()
+        m, zones = self.machine, self._zone_list()
+        reach = self.planner.probe_reach()
+        mesh, _ = self.planner.plan_mesh(zones)
+        qgl = self.planner.plan_qgl(zones)
+        out = [
+            "KRAP plan",
+            "  travel %s | bed %s" % (m.travel.fmt(), m.bed.fmt()),
+            "  probe offset %.2f,%.2f (%s), inset %.1f"
+            % (m.offset[0], m.offset[1], m.offset_src, m.inset),
+            "  scan along %s, overscan %.1f (%s)"
+            % (m.direction.upper(), m.overscan, m.scan_src),
+            "  probe can reach %s" % reach.fmt(),
+        ]
+        if mesh is None:
+            out.append("  full mesh: NONE clears the red zones")
+        else:
+            out.append("  full mesh (KRAP_MESH): %s, %.0f%% of reachable"
+                       % (mesh.fmt(), 100. * mesh.area() / reach.area()))
+        cont = (self._plan_continuous(zones)
+                if self.full_mesh == "continuous" else None)
+        if cont and any(not c for row in cont[3] for c in row):
+            grid, rows, path, reached = cont
+            n = sum(1 for row in reached for c in row if c)
+            out.append("  full BED_MESH_CALIBRATE: one continuous scan, %d rows"
+                       " (%s points wide), %d of %d points measured, %d filled"
+                       " by slope (Beacon scan or METHOD=rapid_scan;"
+                       " otherwise stitched scans)"
+                       % (len(rows), "/".join(str(w) for w in sorted(
+                           {i1 - i0 + 1 for _j, i0, i1 in rows})), n,
+                          grid.nx * grid.ny, grid.nx * grid.ny - n))
+        elif self.full_mesh in ("continuous", "multi"):
+            planned = self._plan_multi(zones)
+            if planned and len(planned[1]) > 1:
+                grid, scans, covered = planned
+                n = sum(1 for row in covered for c in row if c)
+                out.append("  full BED_MESH_CALIBRATE: %d scans, %d of %d"
+                           " points measured, %d filled by slope"
+                           % (len(scans), n, grid.nx * grid.ny,
+                              grid.nx * grid.ny - n))
+                for ix in scans:
+                    out.append("    scan %s" % grid.rect_of(ix).fmt())
+        if qgl:
+            out.append("  QGL points (nozzle):")
+            for (x, y), c in zip(qgl, QGL_NAMES):
+                out.append("    %8.2f, %8.2f  %s (probe at %.2f, %.2f)"
+                           % (x, y, c, x + m.offset[0], y + m.offset[1]))
+        else:
+            out.append("  QGL points: NONE clear the red zones")
+        if self.applied:
+            out.append("  filled at startup: "
+                       + ", ".join(sorted(self.applied)))
+        else:
+            out.append("  no 'krap' placeholders in use")
+        out.append("  BED_MESH_CALIBRATE: %s" % (
+            "goes through KRAP" if self.mesh_base != "BED_MESH_CALIBRATE"
+            else "not overridden (use KRAP_MESH)"))
+        if any(not z.enabled for z in zones) or not self.enabled:
+            out.append("  note: some zones are off; startup values assumed"
+                       " every configured zone")
+        gcmd.respond_info("\n".join(out))
+
+
+def load_config(config):
+    return KRAP(config)

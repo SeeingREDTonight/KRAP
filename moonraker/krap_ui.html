@@ -1,0 +1,573 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KRAP · Red zones</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;700&family=JetBrains+Mono:wght@400;500&family=Rajdhani:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --void:#0a0710;--abyss:#100c1a;--deep:#160f24;--cavern:#1e1530;--shadow:#2a1d42;
+  --dusk:#3d2b63;--brand:#5c3d8f;--violet:#7b52c1;--lavender:#a07ee0;--mist:#c8b4f0;
+  --ghost:#e8deff;--spark:#b46ef5;--flare:#d4a4ff;--ash:#8b8099;--red:#e5374f;
+  --pink:#ff5fd2;--cyan:#4dd4ff;--green:#5fe3a1;
+  --body:'DM Sans','Roboto',sans-serif;--head:'Rajdhani','DM Sans',sans-serif;
+  --mono:'JetBrains Mono','Roboto Mono',monospace;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--void);color:var(--ghost);font-family:var(--body);font-size:14px}
+a{color:var(--flare)}
+header{display:flex;align-items:center;gap:14px;padding:12px 18px;background:linear-gradient(90deg,var(--abyss),var(--deep));border-bottom:1px solid var(--shadow);position:sticky;top:0;z-index:5}
+header .back{color:var(--mist);text-decoration:none;font-size:13px;padding:6px 10px;border:1px solid var(--dusk);border-radius:6px}
+header .back:hover{background:var(--cavern)}
+header h1{margin:0;font-family:var(--head);font-weight:700;letter-spacing:.06em;font-size:22px}
+header h1 b{color:var(--red)}
+header .sub{color:var(--ash);font-size:12px}
+header .grow{flex:1}
+.chip{font-size:12px;padding:4px 10px;border-radius:999px;border:1px solid var(--dusk);color:var(--mist);white-space:nowrap}
+.chip.ok{border-color:rgba(95,227,161,.5);color:var(--green)}
+.chip.bad{border-color:rgba(229,55,79,.6);color:var(--red)}
+main{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:16px;padding:16px;max-width:1500px;margin:0 auto}
+@media (max-width:900px){main{grid-template-columns:minmax(0,1fr);padding:10px;gap:10px}}
+@media (max-width:600px){header{flex-wrap:wrap;padding:10px 12px;gap:8px}header h1{font-size:17px}header .sub,header .grow{display:none}}
+.card{background:var(--deep);border:1px solid var(--shadow);border-radius:10px;padding:14px 16px}
+.card h2{margin:0 0 10px;font-family:var(--head);font-weight:600;letter-spacing:.05em;font-size:16px;color:var(--mist);text-transform:uppercase}
+.stack{display:flex;flex-direction:column;gap:16px}
+#mapwrap{position:relative}
+#map{width:100%;height:auto;max-height:calc(100vh - 230px);display:block;background:var(--abyss);border-radius:8px;touch-action:none}
+#readout{font-family:var(--mono);font-size:12px;color:var(--mist);min-height:18px;margin-top:8px}
+#readout .blk{color:var(--red)}#readout .clr{color:var(--green)}
+.layers{display:flex;flex-wrap:wrap;gap:6px 14px;margin-top:10px}
+.layers label{display:flex;align-items:center;gap:6px;font-size:12px;color:var(--mist);cursor:pointer;user-select:none}
+.sw{width:12px;height:12px;border-radius:2px;display:inline-block}
+dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:0}
+dt{color:var(--ash)}dd{margin:0;font-family:var(--mono);font-size:12.5px;text-align:right}
+.src{color:var(--ash);font-family:var(--body);font-size:11px}
+pre{margin:0;background:var(--abyss);border:1px solid var(--shadow);border-radius:6px;padding:10px;font-family:var(--mono);font-size:12px;color:var(--ghost);overflow:auto}
+.snip{position:relative;margin-top:8px}
+.snip button{position:absolute;top:6px;right:6px}
+button{font-family:var(--body);font-size:12px;background:var(--cavern);color:var(--mist);border:1px solid var(--dusk);border-radius:6px;padding:5px 10px;cursor:pointer}
+button:hover{background:var(--shadow);color:var(--ghost)}
+button.primary{background:var(--brand);border-color:var(--violet);color:var(--ghost)}
+.zone{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--shadow)}
+.zone:first-of-type{border-top:0}
+.zone .nm{font-weight:500}.zone .bd{font-family:var(--mono);font-size:11.5px;color:var(--ash)}
+.zone .grow{flex:1}
+.tog{position:relative;width:38px;height:20px;flex:none}
+.tog input{opacity:0;width:0;height:0}
+.tog span{position:absolute;inset:0;background:var(--shadow);border-radius:999px;transition:.15s;cursor:pointer}
+.tog span:before{content:"";position:absolute;width:14px;height:14px;left:3px;top:3px;background:var(--ash);border-radius:50%;transition:.15s}
+.tog input:checked+span{background:rgba(229,55,79,.35)}
+.tog input:checked+span:before{transform:translateX(18px);background:var(--red)}
+#msg{display:none;margin:16px;padding:12px 14px;border-radius:8px;border:1px solid rgba(229,55,79,.5);background:rgba(229,55,79,.08);color:var(--ghost)}
+.muted{color:var(--ash);font-size:12px}
+.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+#hm{width:100%;display:block;background:var(--abyss);border-radius:8px;touch-action:none}
+#hmReadout{font-family:var(--mono);font-size:12px;color:var(--mist);min-height:18px;margin-top:8px}
+.hmstats{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:12px;color:var(--mist);margin-bottom:8px}
+.hmstats b{font-family:var(--mono);font-weight:500;color:var(--ghost)}
+.legend{display:flex;align-items:center;gap:8px;margin-top:8px;font-family:var(--mono);font-size:11.5px;color:var(--ash)}
+.legend .bar{flex:1;height:8px;border-radius:4px;background:linear-gradient(90deg,#4dd4ff,#7b52c1,#e5374f)}
+</style>
+</head>
+<body>
+<header>
+  <a class="back" href="/">&larr; Mainsail</a>
+  <div>
+    <h1><b>K</b>lipper <b>R</b>ed-zone <b>A</b>ware <b>P</b>urge</h1>
+    <div class="sub">red zones · mesh &amp; QGL planner</div>
+  </div>
+  <div class="grow"></div>
+  <span id="chipHomed" class="chip">—</span>
+  <span id="chipZones" class="chip">—</span>
+</header>
+<div id="msg"></div>
+<main>
+  <div class="stack">
+  <section class="card">
+    <h2>Map <span class="muted" style="text-transform:none;letter-spacing:0">(nozzle coordinates · front at the bottom)</span></h2>
+    <div id="mapwrap"><svg id="map" xmlns="http://www.w3.org/2000/svg"></svg></div>
+    <div id="readout">Hover the map for coordinates.</div>
+    <div class="layers" id="layers"></div>
+  </section>
+  <section class="card">
+    <h2>Heightmap <span class="muted" style="text-transform:none;letter-spacing:0">(mesh / probe coordinates · front at the bottom)</span></h2>
+    <div class="hmstats" id="hmStats"></div>
+    <canvas id="hm"></canvas>
+    <div class="legend"><span id="hmLo">—</span><span class="bar"></span><span id="hmHi">—</span></div>
+    <div id="hmReadout">Hover the heightmap for values.</div>
+    <div class="layers"><label><input type="checkbox" id="hmShowFilled"> show slope-filled points (hatched)</label></div>
+  </section>
+  </div>
+  <div class="stack">
+    <section class="card">
+      <h2>Red zones</h2>
+      <div class="row" style="margin-bottom:6px">
+        <span class="grow muted" id="zoneSummary"></span>
+        <label class="tog" title="Enforce all red zones"><input type="checkbox" id="globalTog"><span></span></label>
+      </div>
+      <div id="zones"></div>
+    </section>
+    <section class="card">
+      <h2>Machine</h2>
+      <dl id="machine"></dl>
+    </section>
+    <section class="card">
+      <h2>Mesh plan</h2>
+      <dl id="meshInfo"></dl>
+      <div class="muted" id="meshApplied" style="margin-top:8px"></div>
+      <div class="snip"><pre id="snipMesh"></pre><button data-copy="snipMesh">Copy</button></div>
+    </section>
+    <section class="card">
+      <h2>QGL points</h2>
+      <div class="muted" id="qglApplied" style="margin-bottom:8px"></div>
+      <div class="snip"><pre id="snipQgl"></pre><button data-copy="snipQgl">Copy</button></div>
+      <div class="row" style="margin-top:10px">
+        <button class="primary" id="recalc">Recalculate (KRAP_CALC)</button>
+        <span class="muted" id="recalcNote"></span>
+      </div>
+    </section>
+  </div>
+</main>
+<script>
+(() => {
+"use strict";
+const POLL_MS = 1000;
+const LAYERS = [
+  {id:"travel",  label:"Travel",       color:"var(--lavender)", on:true},
+  {id:"bed",     label:"Bed",          color:"var(--cyan)",     on:true},
+  {id:"reach",   label:"Probe reach",  color:"var(--spark)",    on:true},
+  {id:"mesh",    label:"Full mesh (● slope-filled)", color:"var(--violet)", on:true},
+  {id:"last",    label:"Last mesh",    color:"var(--pink)",     on:true},
+  {id:"qgl",     label:"QGL points",   color:"var(--flare)",    on:true},
+  {id:"objects", label:"Print objects",color:"var(--green)",    on:true},
+  {id:"head",    label:"Toolhead",     color:"var(--ghost)",    on:true},
+];
+const layerOn = Object.fromEntries(LAYERS.map(l => [l.id, l.on]));
+try { Object.assign(layerOn, JSON.parse(localStorage.getItem("krap.layers") || "{}")); } catch (e) {}
+
+let S = null, TH = null, EO = null, BM = null, view = null;
+const $ = id => document.getElementById(id);
+const f = (v, d = 2) => (v === null || v === undefined) ? "—" : Number(v).toFixed(d);
+const rectTxt = r => r ? `X ${f(r[0])}–${f(r[2])} · Y ${f(r[1])}–${f(r[3])}` : "—";
+const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
+
+// ---------- Moonraker ----------
+async function query() {
+  const url = "/printer/objects/query?krap&toolhead=position,homed_axes,axis_minimum,axis_maximum&exclude_object=objects,current_object&bed_mesh=profile_name,mesh_min,mesh_max,probed_matrix";
+  const res = await fetch(url, {cache: "no-store"});
+  if (res.status === 401 || res.status === 403)
+    throw new Error("Moonraker refused the request (" + res.status + "). Add this computer to trusted_clients in moonraker.conf.");
+  if (!res.ok) throw new Error("Moonraker returned " + res.status);
+  const st = (await res.json()).result.status;
+  if (!st.krap) throw new Error("KRAP isn't loaded in Klipper. Add [include krap.cfg] and restart.");
+  return st;
+}
+async function gcode(script) {
+  const res = await fetch("/printer/gcode/script?script=" + encodeURIComponent(script), {method: "POST"});
+  if (!res.ok) {
+    let m = res.status + "";
+    try { m = (await res.json()).error.message; } catch (e) {}
+    throw new Error(m);
+  }
+}
+function showMsg(t) { const m = $("msg"); m.style.display = t ? "block" : "none"; m.textContent = t || ""; }
+
+async function tick() {
+  try {
+    const st = await query();
+    S = st.krap; TH = st.toolhead || null; EO = st.exclude_object || null;
+    BM = st.bed_mesh || null;
+    showMsg(S.error ? "KRAP plan error: " + S.error : "");
+    render();
+    renderHeightmap();
+  } catch (e) { showMsg(e.message); }
+}
+
+// ---------- geometry ----------
+const INF = 1e9;
+function zoneBox(z) {
+  return [z.x_min ?? -INF, z.y_min ?? -INF, z.x_max ?? INF, z.y_max ?? INF];
+}
+function inside(z, x, y) {
+  const b = zoneBox(z);
+  return b[0] < x && x < b[2] && b[1] < y && y < b[3];
+}
+function computeView() {
+  const t = S.travel || [0, 0, 300, 300];
+  let x0 = t[0], y0 = t[1], x1 = t[2], y1 = t[3];
+  const grow = r => { if (!r) return; x0 = Math.min(x0, r[0]); y0 = Math.min(y0, r[1]); x1 = Math.max(x1, r[2]); y1 = Math.max(y1, r[3]); };
+  grow(S.bed); grow(S.probe_reach);
+  const pad = Math.max(x1 - x0, y1 - y0) * 0.06 + 8;
+  return {x0: x0 - pad, y0: y0 - pad, x1: x1 + pad, y1: y1 + pad};
+}
+const sx = x => x - view.x0;
+const sy = y => view.y1 - y;
+const clampX = x => Math.max(view.x0, Math.min(view.x1, x));
+const clampY = y => Math.max(view.y0, Math.min(view.y1, y));
+function rectEl(r, attrs) {
+  const x0 = clampX(r[0]), x1 = clampX(r[2]), y0 = clampY(r[1]), y1 = clampY(r[3]);
+  return `<rect x="${sx(x0)}" y="${sy(y1)}" width="${Math.max(0, x1 - x0)}" height="${Math.max(0, y1 - y0)}" ${attrs}/>`;
+}
+
+// ---------- render ----------
+function render() {
+  if (!S || S.error) return;
+  view = computeView();
+  const W = view.x1 - view.x0, H = view.y1 - view.y0;
+  const svg = $("map");
+  // stroke/text scale: user units per screen pixel, so sizes stay readable
+  const px = svg.getBoundingClientRect();
+  const k = Math.max(W / Math.max(px.width, 1), H / Math.max(px.height, 1)) || W / 900;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  const sw = n => (n * k).toFixed(3);
+  let g = `<defs>
+    <pattern id="hatch" width="${8*k}" height="${8*k}" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <line x1="0" y1="0" x2="0" y2="${8*k}" stroke="#e5374f" stroke-width="${2.2*k}" stroke-opacity=".55"/></pattern>
+    <pattern id="grid" width="50" height="50" patternUnits="userSpaceOnUse" x="${sx(0) % 50}" y="${sy(0) % 50}">
+      <path d="M50 0H0V50" fill="none" stroke="#2a1d42" stroke-width="${sw(1)}"/></pattern>
+  </defs>`;
+  g += `<rect x="0" y="0" width="${W}" height="${H}" fill="url(#grid)"/>`;
+
+  const t = S.travel;
+  if (layerOn.bed && S.bed)
+    g += rectEl(S.bed, `fill="rgba(77,212,255,.05)" stroke="#4dd4ff" stroke-width="${sw(1.5)}" stroke-dasharray="${sw(10)} ${sw(5)}"`);
+  if (layerOn.travel && t)
+    g += rectEl(t, `fill="none" stroke="#a07ee0" stroke-width="${sw(2)}"`);
+  if (layerOn.reach && S.probe_reach)
+    g += rectEl(S.probe_reach, `fill="none" stroke="#b46ef5" stroke-width="${sw(1.5)}" stroke-dasharray="${sw(4)} ${sw(4)}"`);
+  if (layerOn.mesh && S.full_mesh_mode === "continuous" && S.full_mesh_path) {
+    g += rectEl(S.full_mesh_rect, `fill="rgba(123,82,193,.10)" stroke="none"`);
+    const pts = S.full_mesh_path.map(p => `${sx(p[0])},${sy(p[1])}`).join(" ");
+    g += `<polyline points="${pts}" fill="none" stroke="#7b52c1" stroke-width="${sw(1.2)}" stroke-linejoin="round" stroke-opacity=".9"><title>probe scan path</title></polyline>`;
+    const p0 = S.full_mesh_path[0];
+    g += `<circle cx="${sx(p0[0])}" cy="${sy(p0[1])}" r="${3*k}" fill="#a07ee0"><title>scan start</title></circle>`;
+    for (const p of (S.full_mesh_unreached || []))
+      g += `<circle cx="${sx(p[0])}" cy="${sy(p[1])}" r="${1.8*k}" fill="#ff6b35"><title>filled by slope ${f(p[0],1)}, ${f(p[1],1)}</title></circle>`;
+  } else if (layerOn.mesh && S.full_mesh_scans && S.full_mesh_scans.length > 1) {
+    S.full_mesh_scans.forEach((r, i) => {
+      g += rectEl(r, `fill="rgba(123,82,193,.18)" stroke="#7b52c1" stroke-width="${sw(1.5)}"`);
+      const cx = (r[0] + r[2]) / 2, cy = (r[1] + r[3]) / 2;
+      g += `<text x="${sx(cx)}" y="${sy(cy)}" fill="#a07ee0" font-size="${11*k}" font-family="JetBrains Mono,monospace" text-anchor="middle" dominant-baseline="middle">scan ${i + 1}</text>`;
+    });
+    for (const p of (S.full_mesh_unreached || []))
+      g += `<circle cx="${sx(p[0])}" cy="${sy(p[1])}" r="${1.8*k}" fill="#ff6b35"><title>filled by slope ${f(p[0],1)}, ${f(p[1],1)}</title></circle>`;
+  } else if (layerOn.mesh && S.full_mesh)
+    g += rectEl(S.full_mesh, `fill="rgba(123,82,193,.22)" stroke="#7b52c1" stroke-width="${sw(1.5)}"`);
+  if (layerOn.last && S.last_mesh && S.last_mesh.path) {
+    const pts = S.last_mesh.path.map(p => `${sx(p[0])},${sy(p[1])}`).join(" ");
+    g += `<polyline points="${pts}" fill="none" stroke="#ff5fd2" stroke-width="${sw(1)}" stroke-dasharray="${sw(4)} ${sw(3)}"/>`;
+  } else if (layerOn.last && S.last_mesh && S.last_mesh.scans)
+    S.last_mesh.scans.forEach(r => g += rectEl(r, `fill="none" stroke="#ff5fd2" stroke-width="${sw(2)}"`));
+  else if (layerOn.last && S.last_mesh && S.last_mesh.rect)
+    g += rectEl(S.last_mesh.rect, `fill="rgba(255,95,210,.10)" stroke="#ff5fd2" stroke-width="${sw(2)}"`);
+
+  if (layerOn.objects && EO && EO.objects) {
+    for (const o of EO.objects) {
+      if (!o.polygon || !o.polygon.length) continue;
+      const pts = o.polygon.map(p => `${sx(p[0])},${sy(p[1])}`).join(" ");
+      const cur = EO.current_object === o.name;
+      g += `<polygon points="${pts}" fill="rgba(95,227,161,${cur ? .35 : .15})" stroke="#5fe3a1" stroke-width="${sw(1.2)}"><title>${esc(o.name)}</title></polygon>`;
+    }
+  }
+
+  for (const [name, z] of Object.entries(S.zones || {})) {
+    const b = zoneBox(z);
+    const on = z.enabled && S.enabled;
+    g += rectEl(b, `fill="${on ? "url(#hatch)" : "none"}" stroke="#e5374f" stroke-width="${sw(2)}" ${on ? "" : `stroke-dasharray="${sw(6)} ${sw(4)}" stroke-opacity=".6"`}`);
+    // label just past the zone's inner face, anchored away from the map edge
+    const x0 = clampX(b[0]), x1 = clampX(b[2]), y0 = clampY(b[1]), y1 = clampY(b[3]);
+    let lx = (x0 + x1) / 2, anchor = "middle";
+    if (x0 <= view.x0) { lx = x0 + 4*k; anchor = "start"; }
+    else if (x1 >= view.x1) { lx = x1 - 4*k; anchor = "end"; }
+    let ly = y1 + 5*k, base = "auto";               // above the zone
+    if (y1 >= view.y1) { ly = y0 - 5*k; base = "hanging"; }  // zone reaches the top: below it
+    g += `<text x="${sx(lx)}" y="${sy(ly)}" fill="#ff8a9b" font-size="${11*k}" font-family="JetBrains Mono,monospace" text-anchor="${anchor}" dominant-baseline="${base}">${esc(name)}</text>`;
+  }
+
+  const off = S.probe_offset || [0, 0];
+  if (layerOn.qgl && S.qgl_points) {
+    const q = S.qgl_points;
+    g += `<polygon points="${q.map(p => `${sx(p[0])},${sy(p[1])}`).join(" ")}" fill="none" stroke="#d4a4ff" stroke-width="${sw(1)}" stroke-dasharray="${sw(3)} ${sw(3)}"/>`;
+    q.forEach((p, i) => {
+      const px = p[0] + off[0], py = p[1] + off[1];
+      g += `<line x1="${sx(p[0])}" y1="${sy(p[1])}" x2="${sx(px)}" y2="${sy(py)}" stroke="#d4a4ff" stroke-width="${sw(1)}" stroke-opacity=".6"/>`;
+      g += `<circle cx="${sx(p[0])}" cy="${sy(p[1])}" r="${4*k}" fill="#d4a4ff"><title>QGL ${i+1} nozzle ${f(p[0])}, ${f(p[1])}</title></circle>`;
+      g += `<path d="M${sx(px)-5*k} ${sy(py)}h${10*k}M${sx(px)} ${sy(py)-5*k}v${10*k}" stroke="#d4a4ff" stroke-width="${sw(1.5)}"><title>QGL ${i+1} probe ${f(px)}, ${f(py)}</title></path>`;
+    });
+  }
+
+  if (layerOn.head && TH && TH.position) {
+    const homed = TH.homed_axes || "";
+    if (homed.includes("x") && homed.includes("y")) {
+      const [x, y] = TH.position;
+      g += `<line x1="${sx(x)}" y1="${sy(y)}" x2="${sx(x+off[0])}" y2="${sy(y+off[1])}" stroke="#e8deff" stroke-width="${sw(1)}" stroke-opacity=".5"/>`;
+      g += `<circle cx="${sx(x+off[0])}" cy="${sy(y+off[1])}" r="${3.5*k}" fill="none" stroke="#e8deff" stroke-width="${sw(1.5)}"><title>probe</title></circle>`;
+      g += `<circle cx="${sx(x)}" cy="${sy(y)}" r="${6*k}" fill="#ff6b35" stroke="#0a0710" stroke-width="${sw(1.5)}"><title>nozzle ${f(x)}, ${f(y)}</title></circle>`;
+    }
+  }
+
+  // axis labels at the travel corners
+  if (t) {
+    const lab = (x, y, s, a) => `<text x="${sx(x)}" y="${sy(y)}" fill="#8b8099" font-size="${10*k}" font-family="JetBrains Mono,monospace" text-anchor="${a}">${s}</text>`;
+    g += lab(t[0], t[3] + 6*k, `X${f(t[0],0)} Y${f(t[3],0)}`, "start");
+    g += lab(t[2], t[3] + 6*k, `X${f(t[2],0)} Y${f(t[3],0)}`, "end");
+    g += lab((t[0]+t[2])/2, t[1] - 14*k, "FRONT", "middle");
+  }
+  svg.innerHTML = g;
+
+  renderSide();
+}
+
+function renderLayers() {
+  $("layers").innerHTML = LAYERS.map(l =>
+    `<label><input type="checkbox" data-layer="${l.id}" ${layerOn[l.id] ? "checked" : ""}>
+     <span class="sw" style="background:${l.color}"></span>${l.label}</label>`).join("");
+  $("layers").querySelectorAll("input").forEach(cb => cb.addEventListener("change", () => {
+    layerOn[cb.dataset.layer] = cb.checked;
+    try { localStorage.setItem("krap.layers", JSON.stringify(layerOn)); } catch (e) {}
+    render();
+  }));
+}
+
+let zonesKey = "";
+function renderSide() {
+  const homed = (TH && TH.homed_axes) || "";
+  const ch = $("chipHomed");
+  ch.textContent = homed ? "homed: " + homed.toUpperCase() : "not homed";
+  ch.className = "chip " + (homed.includes("x") && homed.includes("y") ? "ok" : "");
+  const cz = $("chipZones");
+  cz.textContent = S.enabled ? "zones enforced" : "zones OFF";
+  cz.className = "chip " + (S.enabled ? "ok" : "bad");
+  $("globalTog").checked = !!S.enabled;
+
+  const zones = Object.entries(S.zones || {});
+  $("zoneSummary").textContent = `${zones.length} zone${zones.length === 1 ? "" : "s"} · margin ${f(S.margin, 1)} mm`;
+  const key = JSON.stringify(zones) + S.enabled;
+  if (key !== zonesKey) {
+    zonesKey = key;
+    $("zones").innerHTML = zones.length ? zones.map(([n, z]) => {
+      const parts = ["x", "y", "z"].map(a => {
+        const lo = z[a + "_min"], hi = z[a + "_max"], A = a.toUpperCase();
+        if (lo === null && hi === null) return "";
+        if (lo === null) return `${A} &lt; ${f(hi)}`;
+        if (hi === null) return `${A} &gt; ${f(lo)}`;
+        return `${A} ${f(lo)}–${f(hi)}`;
+      }).filter(Boolean).join(" · ");
+      return `<div class="zone"><div class="grow"><div class="nm">${esc(n)}</div><div class="bd">${parts}</div></div>
+        <label class="tog" title="Enforce ${esc(n)}"><input type="checkbox" data-zone="${esc(n)}" ${z.enabled ? "checked" : ""}><span></span></label></div>`;
+    }).join("") : `<div class="muted">No [krap_redzone] sections configured.</div>`;
+    $("zones").querySelectorAll("input[data-zone]").forEach(cb => cb.addEventListener("change", () => setZone(cb, cb.dataset.zone)));
+  }
+
+  const off = S.probe_offset || [0, 0];
+  $("machine").innerHTML = `
+    <dt>Travel</dt><dd>${rectTxt(S.travel)}</dd>
+    <dt>Bed ${S.bed_defined ? "" : '<span class="src">(= travel)</span>'}</dt><dd>${rectTxt(S.bed)}</dd>
+    <dt>Probe offset <span class="src">${esc(S.probe_offset_source || "")}</span></dt><dd>X ${f(off[0])} · Y ${f(off[1])}</dd>
+    <dt>Probe inset</dt><dd>${f(S.probe_inset, 1)} mm</dd>
+    <dt>Scan <span class="src">${esc(S.scan_source || "")}</span></dt><dd>along ${(S.scan_direction || "?").toUpperCase()} · overscan ${f(S.scan_overscan, 1)}</dd>
+    <dt>Probe reach</dt><dd>${rectTxt(S.probe_reach)}</dd>`;
+
+  const lm = S.last_mesh;
+  $("meshInfo").innerHTML = `
+    ${S.full_mesh_mode === "continuous"
+      ? `<dt>Full mesh</dt><dd>one continuous scan</dd>
+    <dt class="src">rows</dt><dd>${S.full_mesh_rows[0]} rows, ${S.full_mesh_rows[1].join(" / ")} points wide</dd>
+    <dt class="src">area</dt><dd>${rectTxt(S.full_mesh_rect)}</dd>
+    <dt>Coverage</dt><dd>${(S.full_mesh_coverage * 100).toFixed(1)}% measured · ${(S.full_mesh_unreached || []).length} pts slope-filled</dd>`
+      : S.full_mesh_mode === "multi"
+      ? `<dt>Full mesh</dt><dd>${S.full_mesh_scans.length} scans, stitched</dd>` +
+        S.full_mesh_scans.map((r, i) => `<dt class="src">scan ${i + 1}</dt><dd>${rectTxt(r)}</dd>`).join("") +
+        `<dt>Coverage</dt><dd>${(S.full_mesh_coverage * 100).toFixed(1)}% measured · ${(S.full_mesh_unreached || []).length} pts slope-filled</dd>`
+      : `<dt>Full mesh</dt><dd>${rectTxt(S.full_mesh)}</dd>
+    <dt>Coverage</dt><dd>${S.full_mesh_coverage === null || S.full_mesh_coverage === undefined ? "—" : (S.full_mesh_coverage * 100).toFixed(1) + "% of reach"}</dd>`}
+    <dt>BED_MESH_CALIBRATE</dt><dd>${S.bed_mesh_override ? '<span style="color:var(--green)">goes through KRAP</span>' : "not overridden (use KRAP_MESH)"}</dd>
+    <dt>Last mesh</dt><dd>${lm ? rectTxt(lm.rect) + (lm.adaptive ? " (adaptive)" : "") + (lm.path ? ` (continuous, ${lm.filled} filled)` : "") + (lm.scans ? ` (${lm.scans.length} scans, ${lm.filled} filled${lm.stitch_offsets && lm.stitch_offsets.length ? ", offset " + lm.stitch_offsets.map(o => (o >= 0 ? "+" : "") + o.toFixed(4)).join("/") + " mm" : ""})` : "") : "none since restart"}</dd>`;
+  const r = S.probe_reach;
+  $("snipMesh").textContent = r
+    ? `[bed_mesh]\nmesh_min: ${f(r[0])},${f(r[1])}\nmesh_max: ${f(r[2])},${f(r[3])}`
+    : "# probe reach unavailable";
+  const ap = S.applied || {};
+  const used = (keys) => keys.every(k => k in ap);
+  $("meshApplied").innerHTML = used(["bed_mesh.mesh_min", "bed_mesh.mesh_max"])
+    ? '<span style="color:var(--green)">In use:</span> [bed_mesh] mesh_min / mesh_max = krap, filled at startup.'
+    : 'Not in use. Set mesh_min and mesh_max to <code>krap</code> in [bed_mesh], or paste:';
+  $("qglApplied").innerHTML = used(["quad_gantry_level.points"])
+    ? '<span style="color:var(--green)">In use:</span> [quad_gantry_level] points = krap, filled at startup.'
+    : 'Not in use. Set points to <code>krap</code> in [quad_gantry_level], or paste:';
+  const names = ["front left", "rear left", "rear right", "front right"];
+  $("snipQgl").textContent = S.qgl_points
+    ? "[quad_gantry_level]\npoints:\n" + S.qgl_points.map((p, i) =>
+        `   ${f(p[0])},${f(p[1])}   # ${names[i]}, probe at ${f(p[0] + off[0])},${f(p[1] + off[1])}`).join("\n")
+    : "# no QGL rectangle clears the red zones";
+}
+
+// ---------- heightmap ----------
+let HM = null, hmKey = "";
+let showFilled = false;
+try { showFilled = localStorage.getItem("krap.hmFilled") === "1"; } catch (e) {}
+$("hmShowFilled").checked = showFilled;
+$("hmShowFilled").addEventListener("change", e => {
+  showFilled = e.target.checked;
+  try { localStorage.setItem("krap.hmFilled", showFilled ? "1" : "0"); } catch (err) {}
+  hmKey = ""; renderHeightmap();
+});
+function hmColor(t) {          // cyan -> violet -> red
+  const stops = [[77, 212, 255], [123, 82, 193], [229, 55, 79]];
+  t = Math.max(0, Math.min(1, t));
+  const s = t < .5 ? 0 : 1, u = t < .5 ? t * 2 : (t - .5) * 2;
+  const a = stops[s], b = stops[s + 1];
+  return `rgb(${a.map((v, i) => Math.round(v + (b[i] - v) * u)).join(",")})`;
+}
+function renderHeightmap() {
+  const m = BM && BM.probed_matrix;
+  const ok = m && m.length > 1 && m[0] && m[0].length > 1 && BM.mesh_min && BM.mesh_max;
+  const cv = $("hm");
+  const w = Math.max(cv.parentElement.clientWidth - 32, 200);
+  const key = ok ? [BM.profile_name, BM.mesh_min, BM.mesh_max, m.length, m[0].length, m[0][0], m[m.length-1][m[0].length-1],
+                    JSON.stringify((S && S.mesh_masks || {})[BM.profile_name] || null), showFilled, w].join("|") : "none|" + w;
+  if (key === hmKey) return;
+  hmKey = key;
+  if (!ok) {
+    HM = null; cv.height = 0; cv.style.height = "0";
+    $("hmStats").innerHTML = '<span class="muted">No mesh loaded.</span>';
+    $("hmLo").textContent = $("hmHi").textContent = "—";
+    return;
+  }
+  const ny = m.length, nx = m[0].length;
+  let sum = 0; for (const r of m) for (const v of r) sum += v;
+  const mk = (S && S.mesh_masks || {})[BM.profile_name];
+  const filled = new Set();
+  let maskNote = "";
+  if (mk && mk.nx === nx && mk.ny === ny && Math.abs(mk.sum - sum) < 1e-3)
+    for (const [i, j] of mk.filled) filled.add(j * nx + i);
+  else
+    maskNote = mk ? "profile changed since KRAP filled it: showing every point"
+                  : "no slope-filled points recorded for this profile";
+  let lo = Infinity, hi = -Infinity, alo = Infinity, ahi = -Infinity, n = 0, acc = 0;
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const v = m[j][i];
+    alo = Math.min(alo, v); ahi = Math.max(ahi, v);
+    if (filled.has(j * nx + i)) continue;
+    lo = Math.min(lo, v); hi = Math.max(hi, v); n++; acc += v;
+  }
+  const [x0, y0] = BM.mesh_min, [x1, y1] = BM.mesh_max;
+  const pad = 34;
+  const scale = (w - 2 * pad) / (x1 - x0);
+  const h = Math.min((y1 - y0) * scale + 2 * pad, window.innerHeight * 0.8);
+  const sc = Math.min(scale, (h - 2 * pad) / (y1 - y0));
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = w * dpr; cv.height = h * dpr; cv.style.height = h + "px";
+  const c = cv.getContext("2d");
+  c.setTransform(dpr, 0, 0, dpr, 0, 0);
+  c.clearRect(0, 0, w, h);
+  const ox = (w - (x1 - x0) * sc) / 2, oy = pad;
+  const dx = (x1 - x0) / (nx - 1), dy = (y1 - y0) / (ny - 1);
+  const X = x => ox + (x - x0) * sc, Y = y => oy + (y1 - y) * sc;
+  const cw = dx * sc, ch = dy * sc;
+  const span = (hi - lo) || 1;
+  // one pixel per point, scaled up without smoothing: no seams between cells
+  const img = document.createElement("canvas");
+  img.width = nx; img.height = ny;
+  const ic = img.getContext("2d"), id = ic.createImageData(nx, ny);
+  for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
+    const isF = filled.has(j * nx + i);
+    const k = ((ny - 1 - j) * nx + i) * 4;     // row 0 = front = bottom
+    if (isF && !showFilled) { id.data[k + 3] = 0; continue; }
+    const rgb = hmColor((m[j][i] - lo) / span).match(/\d+/g).map(Number);
+    id.data[k] = rgb[0]; id.data[k + 1] = rgb[1]; id.data[k + 2] = rgb[2];
+    id.data[k + 3] = isF ? 90 : 255;
+  }
+  ic.putImageData(id, 0, 0);
+  c.imageSmoothingEnabled = false;
+  c.drawImage(img, X(x0) - cw / 2, Y(y1) - ch / 2, (x1 - x0) * sc + cw, (y1 - y0) * sc + ch);
+  if (showFilled) {                                // hatch the filled cells
+    c.strokeStyle = "rgba(10,7,16,.85)"; c.lineWidth = 1;
+    c.beginPath();
+    for (const q of filled) {
+      const i = q % nx, j = Math.floor(q / nx);
+      const cx = X(x0 + i * dx) - cw / 2, cy = Y(y0 + j * dy) - ch / 2;
+      c.moveTo(cx, cy + ch); c.lineTo(cx + cw, cy);
+    }
+    c.stroke();
+  }
+  c.strokeStyle = "#3d2b63"; c.lineWidth = 1;
+  c.strokeRect(X(x0) - cw / 2, Y(y1) - ch / 2, (x1 - x0) * sc + cw, (y1 - y0) * sc + ch);
+  c.fillStyle = "#8b8099"; c.font = "10px JetBrains Mono, monospace";
+  c.textAlign = "left";  c.fillText(`X${x0.toFixed(0)} Y${y1.toFixed(0)}`, X(x0) - cw / 2, Y(y1) - ch / 2 - 6);
+  c.textAlign = "right"; c.fillText(`X${x1.toFixed(0)} Y${y1.toFixed(0)}`, X(x1) + cw / 2, Y(y1) - ch / 2 - 6);
+  c.textAlign = "center"; c.fillText("FRONT", w / 2, Y(y0) + ch / 2 + 16);
+  HM = {m, nx, ny, x0, y0, dx, dy, X, Y, sc, filled, ox, oy, y1};
+  const mean = n ? acc / n : 0;
+  $("hmLo").textContent = f(lo, 3); $("hmHi").textContent = f(hi, 3);
+  $("hmStats").innerHTML =
+    `<span>profile <b>${esc(BM.profile_name || "—")}</b></span>` +
+    `<span>range <b>${f(hi - lo, 4)} mm</b> over ${n} measured points</span>` +
+    (filled.size ? `<span>Mainsail range ${f(ahi - alo, 4)} mm (includes ${filled.size} filled)</span>` : "") +
+    `<span>mean <b>${f(mean, 4)}</b></span>` +
+    (maskNote ? `<span class="muted">${maskNote}</span>` : "");
+}
+$("hm").addEventListener("pointermove", ev => {
+  if (!HM) return;
+  const r = $("hm").getBoundingClientRect();
+  const px = ev.clientX - r.left, py = ev.clientY - r.top;
+  const x = HM.x0 + (px - HM.ox) / HM.sc, y = HM.y1 - (py - HM.oy) / HM.sc;
+  const i = Math.round((x - HM.x0) / HM.dx), j = Math.round((y - HM.y0) / HM.dy);
+  if (i < 0 || j < 0 || i >= HM.nx || j >= HM.ny) { $("hmReadout").textContent = "Hover the heightmap for values."; return; }
+  const isF = HM.filled.has(j * HM.nx + i);
+  $("hmReadout").innerHTML = `X ${f(HM.x0 + i * HM.dx, 1)} Y ${f(HM.y0 + j * HM.dy, 1)} · ` +
+    (isF ? `<span style="color:var(--ash)">filled by slope (not measured)${showFilled ? " · " + f(HM.m[j][i], 4) : ""}</span>`
+         : `<b>${f(HM.m[j][i], 4)} mm</b>`);
+});
+$("hm").addEventListener("pointerleave", () => $("hmReadout").textContent = "Hover the heightmap for values.");
+
+// ---------- actions ----------
+async function setZone(cb, zone) {
+  const enable = cb.checked;
+  if (!enable && !confirm(zone ? `Stop enforcing red zone '${zone}'? Moves into it will no longer be blocked.`
+                               : "Stop enforcing ALL red zones? Nothing will block moves into them."))
+    { cb.checked = !enable; return; }
+  try {
+    await gcode(`KRAP_SET ENABLE=${enable ? 1 : 0}` + (zone ? ` ZONE=${zone}` : ""));
+    zonesKey = ""; await tick();
+  } catch (e) { cb.checked = !enable; showMsg("KRAP_SET failed: " + e.message); }
+}
+$("globalTog").addEventListener("change", e => setZone(e.target, null));
+$("recalc").addEventListener("click", async () => {
+  $("recalcNote").textContent = "running…";
+  try { await gcode("KRAP_CALC"); $("recalcNote").textContent = "done (full output in the console)"; await tick(); }
+  catch (e) { $("recalcNote").textContent = "failed: " + e.message; }
+});
+document.querySelectorAll("button[data-copy]").forEach(b => b.addEventListener("click", () => {
+  const text = $(b.dataset.copy).textContent;
+  const done = () => { b.textContent = "Copied"; setTimeout(() => b.textContent = "Copy", 1200); };
+  if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(text).then(done); return; }
+  const ta = document.createElement("textarea");  // plain-http fallback
+  ta.value = text; document.body.appendChild(ta); ta.select();
+  try { document.execCommand("copy"); done(); } finally { ta.remove(); }
+}));
+
+// ---------- hover readout ----------
+$("map").addEventListener("pointermove", ev => {
+  if (!view) return;
+  const svg = $("map"), pt = svg.createSVGPoint();
+  pt.x = ev.clientX; pt.y = ev.clientY;
+  const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+  const x = p.x + view.x0, y = view.y1 - p.y;
+  const off = S.probe_offset || [0, 0];
+  const hit = Object.entries(S.zones || {}).find(([, z]) => z.enabled && inside(z, x, y));
+  $("readout").innerHTML = `nozzle X ${f(x, 1)} Y ${f(y, 1)} · probe X ${f(x + off[0], 1)} Y ${f(y + off[1], 1)} · ` +
+    (hit ? `<span class="blk">blocked by ${esc(hit[0])}</span>` : `<span class="clr">clear</span>`);
+});
+$("map").addEventListener("pointerleave", () => $("readout").textContent = "Hover the map for coordinates.");
+
+window.addEventListener("resize", () => { render(); renderHeightmap(); });
+renderLayers();
+tick();
+setInterval(tick, POLL_MS);
+})();
+</script>
+</body>
+</html>

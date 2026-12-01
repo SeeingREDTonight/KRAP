@@ -1,0 +1,13 @@
+# Add to moonraker.conf
+
+# Serves the KRAP page at /server/krap (Mainsail sidebar link)
+[krap_ui]
+# page_path: ~/KRAP/moonraker/krap_ui.html   # only if krap_ui.html isn't found next to krap_ui.py
+
+# Optional: update KRAP from Mainsail's update manager (public repo only)
+[update_manager krap]
+type: git_repo
+path: ~/KRAP
+origin: https://github.com/SeeingREDTonight/KRAP.git
+primary_branch: main
+managed_services: klipper moonraker
