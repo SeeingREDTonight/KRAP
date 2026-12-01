@@ -779,6 +779,26 @@ def to_stl(boxes, title="KRAP red zones"):
     return b"".join(out)
 
 
+def to_bed_model(boxes, bed, height=10.0, plate=1.0):
+    """Binary STL for a slicer's custom bed model (Printer settings > Bed
+    shape > Model). Slicers put the model's origin at the centre of the
+    bed, so it is written centred on the bed: a plate exactly the size of
+    the bed (top at Z0) with a block on it for each zone, cut to the bed
+    edge. Blocks are `height` tall, or the zone's z_max if lower. Because
+    the plate covers the whole bed, slicers that centre the model by its
+    bounding box line it up the same way."""
+    cx, cy = (bed.x0 + bed.x1) / 2., (bed.y0 + bed.y1) / 2.
+    hx, hy = (bed.x1 - bed.x0) / 2., (bed.y1 - bed.y0) / 2.
+    solids = [("bed", (-hx, -hy, -plate), (hx, hy, 0.0), None)]
+    for name, lo, hi, e in boxes:
+        x0, x1 = max(lo[0], bed.x0) - cx, min(hi[0], bed.x1) - cx
+        y0, y1 = max(lo[1], bed.y0) - cy, min(hi[1], bed.y1) - cy
+        top = min(height, hi[2])
+        if x1 - x0 > 1e-6 and y1 - y0 > 1e-6 and top > max(lo[2], 0.) + 1e-6:
+            solids.append((name, (x0, y0, max(lo[2], 0.)), (x1, y1, top), e))
+    return to_stl(solids, title="KRAP bed model")
+
+
 def to_step(boxes, title="KRAP red zones"):
     """STEP AP214 file, one named solid per zone (a manifold B-rep box)."""
     import time
@@ -2554,8 +2574,11 @@ class KRAP:
             raise gcmd.error("KRAP: can't find the config folder")
         orca = orca_volumes(boxes, m.z_travel)
         files = {"krap_zones_orca.txt": (orca + "\n").encode(),
-                 "krap_zones.stl": to_stl(boxes),
+                 "krap_bed_model.stl": to_bed_model(boxes, m.bed),
                  "krap_zones.step": to_step(boxes).encode()}
+        stale = os.path.join(folder, "krap_zones.stl")   # older exports
+        if os.path.exists(stale):
+            os.remove(stale)
         for name, data in files.items():
             path = os.path.join(folder, name)
             with open(path + ".tmp", "wb") as f:
@@ -2566,8 +2589,12 @@ class KRAP:
             " travel limits (Z 0-%.0f)\n"
             "  OrcaSlicer 2.5+: Printer settings > Basic information >"
             " Printable space > Toolhead collision volumes:\n  %s\n"
-            "  files in the config folder: %s"
-            % (len(boxes), m.z_travel[1], orca, ", ".join(sorted(files))))
+            "  krap_bed_model.stl: Printer settings > Bed shape > Model (bed"
+            " %.0f x %.0f, origin %.0f,%.0f: match the slicer's bed shape)\n"
+            "  krap_zones.step: for CAD, in printer coordinates\n"
+            "  files are in the config folder"
+            % (len(boxes), m.z_travel[1], orca, m.bed.x1 - m.bed.x0,
+               m.bed.y1 - m.bed.y0, 0.0 - m.bed.x0 + 0.0, 0.0 - m.bed.y0 + 0.0))
 
     cmd_KRAP_QGL_LOG_help = ("Show recent QGL runs logged by KRAP (needs"
                              " qgl_log: True) and check each Z motor for"

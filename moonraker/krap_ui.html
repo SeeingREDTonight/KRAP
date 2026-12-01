@@ -130,14 +130,15 @@ button.primary{background:var(--brand);border-color:var(--violet);color:var(--gh
     </section>
     <section class="card">
       <h2>Slicer export</h2>
-      <div class="muted" style="margin-bottom:8px">Red zones as slicer keep-out volumes, margin included. In OrcaSlicer 2.5+, paste into Printer settings &rsaquo; Basic information &rsaquo; Printable space &rsaquo; <b>Toolhead collision volumes</b>: travel moves are routed around them and models can't be placed in them.</div>
+      <div class="muted" style="margin-bottom:8px">Red zones as slicer keep-out volumes, margin included. In OrcaSlicer 2.5+, paste into Printer settings &rsaquo; Basic information &rsaquo; Printable space &rsaquo; <b>Toolhead collision volumes</b>: travel moves are routed around them and models can't be placed in them.
+        For other slicers, <b>krap_bed_model.stl</b> goes in Printer settings &rsaquo; Bed shape &rsaquo; Model: it lines up with the bed by itself and shows the zones (visual only).</div>
       <div class="snip"><pre id="snipOrca" style="white-space:pre-wrap;word-break:break-all;padding-right:64px"></pre><button data-copy="snipOrca">Copy</button></div>
       <div class="row" style="margin-top:10px">
-        <button class="primary" id="exportBtn">Export STL + STEP</button>
+        <button class="primary" id="exportBtn">Export bed model + STEP</button>
         <span class="muted" id="exportNote"></span>
       </div>
       <div class="row" id="exportLinks" style="margin-top:8px;display:none">
-        <a href="/server/files/config/krap_zones.stl" download>krap_zones.stl</a>
+        <a href="/server/files/config/krap_bed_model.stl" download>krap_bed_model.stl</a>
         <a href="/server/files/config/krap_zones.step" download>krap_zones.step</a>
         <a href="/server/files/config/krap_zones_orca.txt" download>krap_zones_orca.txt</a>
       </div>
