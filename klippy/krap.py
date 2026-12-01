@@ -184,6 +184,26 @@ def fmt_range(zone, axis):
                          fmt(zone.hi[axis]))
 
 
+# A home refused at G28 or by the backstop inside the home (homing A, at
+# B's position): A, B, B position, zone, zone's B range, B, A lowercase
+REFUSE_G28 = ("KRAP: homing %s at %s%.2f would cross red zone '%s' (%s);"
+              " move %s out of that range first, or set homing_clearance:"
+              " move with homing_clearance_axes: %s")
+REFUSE_BACKSTOP = REFUSE_G28 + (" (the home was stopped, so the motors are"
+                                " off; home again)")
+# Anything but a command_error inside the homing check: refuse (fail safe)
+FAULT = ("KRAP: the homing check failed (%s); homing refused. KRAP_SET"
+         " ENABLE=0 turns the red zones off")
+
+
+def refuse_text(template, axis, pos, zone):
+    """REFUSE_G28 or REFUSE_BACKSTOP for a home of axis (0 or 1) at pos."""
+    b = 1 - axis
+    return template % (AXES[axis].upper(), AXES[b].upper(), pos[b],
+                       zone.name, fmt_range(zone, b), AXES[b].upper(),
+                       AXES[axis])
+
+
 # ---- planner geometry ----------------------------------------------------
 # what a mesh scan prints as it goes (Beacon, bed_mesh, rapid scans): the
 # scan tests keep these out of the console
@@ -1494,6 +1514,13 @@ class KRAP:
         self.zones = {}
         self.toolhead = None
         self.kin = None
+        # homing backstop: the axis (0 or 1) of the X/Y home under way, a
+        # depth >0 while one of its passes runs (exempt from the move
+        # check), and the main kinematics' X and Y rails
+        self._xy_home_axis = None
+        self._exempt_depth = 0
+        self._homing_supported = False
+        self._xy_rails = ()
         self.plan = {}
         # the same plan unrounded, for KRAP_CALC's printout
         self._plan_parts = None
@@ -2100,6 +2127,7 @@ class KRAP:
             raise self.printer.config_error(
                 "KRAP: kinematics has no check_move(); this Klipper/Kalico"
                 " version is not supported")
+        self._setup_homing(kin)
         if getattr(orig, "_krap_wrapped", False):
             self.kin = kin
             return
@@ -2135,6 +2163,10 @@ class KRAP:
         return bool(limited) and all(a in homed for a in limited)
 
     def _check_move(self, move):
+        # a pass of an X/Y home: the backstop judged it at home_rails_begin
+        # (the kinematics' own check still runs after this one)
+        if self._exempt_depth > 0:
+            return
         if not self.enabled or not self.zones:
             return
         # Positions are meaningless until the axes are homed; the homed
@@ -2144,6 +2176,128 @@ class KRAP:
         if zone is None:
             return
         raise move.move_error("KRAP: move enters red zone '%s'" % zone.name)
+
+    # ---- homing: the backstop inside the home -----------------------------
+    def _setup_homing(self, kin):
+        """Hook the homing events; with zones configured, also wrap the
+        toolhead's drip_move so the passes of an X/Y home skip the move
+        check. With no zones nothing is wrapped and the handlers do
+        nothing."""
+        rails = getattr(kin, "rails", None)
+        if isinstance(rails, list) and len(rails) >= 2:
+            self._xy_rails = (rails[0], rails[1])
+            self._homing_supported = True
+        else:
+            logging.info("KRAP: homing checks off: kinematics without X/Y"
+                         " rails")
+        reg = self.printer.register_event_handler
+        reg("homing:home_rails_begin", self._on_home_rails_begin)
+        reg("homing:home_rails_end", self._on_home_rails_end)
+        reg("stepper_enable:motor_off", self._on_motor_off)
+        if not self.zones or not self._homing_supported:
+            return
+        orig = getattr(self.toolhead, "drip_move", None)
+        if not callable(orig):
+            logging.info("KRAP: toolhead has no drip_move(); X/Y homing"
+                         " passes keep the move check")
+            return
+        if getattr(orig, "_krap_wrapped", False):
+            return
+
+        def krap_drip_move(*args, **kwargs):
+            newpos = args[0] if args else kwargs.get("newpos")
+            if not self._homing_pass(newpos):
+                return orig(*args, **kwargs)
+            self._exempt_depth += 1
+            try:
+                return orig(*args, **kwargs)
+            finally:
+                self._exempt_depth -= 1
+
+        krap_drip_move._krap_wrapped = True
+        # Instance attribute, as for check_move: homing.py's
+        # self.toolhead.drip_move(...) now comes here first.
+        self.toolhead.drip_move = krap_drip_move
+
+    def _homing_pass(self, newpos):
+        """True for a drip move that is a pass of the X/Y home under way:
+        it moves that axis and no other. A probe or a Z home moves Z, so a
+        stale axis can never exempt one."""
+        axis = self._xy_home_axis
+        if axis is None or newpos is None:
+            return False
+        try:
+            cur = self.toolhead.get_position()
+            for i in range(3):
+                moved = abs(newpos[i] - cur[i]) > 1e-6     # mm: float noise
+                if moved != (i == axis):
+                    return False
+            return True
+        except Exception:
+            logging.exception("KRAP: could not read a drip move")
+            return False                    # fail safe: keep the check
+
+    def _home_sweep(self, axis, rail, pos, homed):
+        """(zone, a_start, a_end) for a home of X or Y (axis 0 or 1): the
+        zone its sweep from its start to its endstop would cross, or None.
+        The start is the real position if the axis is homed, else its
+        travel limit away from the endstop. Not judged (None) unless every
+        require_homed axis but this one is in homed (homed_axes)."""
+        info = rail.get_homing_info()
+        a_end = info.position_endstop
+        far_limit = None
+        if AXES[axis] in homed:
+            a_start = pos[axis]
+        else:
+            lo, hi = rail.get_range()
+            a_start = far_limit = lo if info.positive_dir else hi
+        if not (set(self.require_homed) - {AXES[axis]}) <= set(homed):
+            return None, a_start, a_end
+        zone = sweep_hit(self._homing_zones(), axis, a_start, a_end, pos,
+                         "z" in homed, far_limit)
+        return zone, a_start, a_end
+
+    def _on_home_rails_begin(self, homing_state, rails):
+        """The backstop: refuse a home of the main kinematics' X or Y rail
+        (matched by identity) whose sweep would cross a zone. Raising here
+        fails the home, and klippy then turns the motors off. Z rails and
+        other modules' rails are ignored."""
+        self._xy_home_axis = None           # first, whatever follows
+        if not self.enabled or not self.zones or not self._homing_supported:
+            return
+        axis = None
+        try:
+            for rail in rails:
+                a = None
+                for i, xy in enumerate(self._xy_rails):
+                    if rail is xy:
+                        a = i
+                if a is None:
+                    continue
+                pos = self.toolhead.get_position()
+                homed = self.kin.get_status(
+                    self.reactor.monotonic())["homed_axes"]
+                zone, _start, _end = self._home_sweep(a, rail, pos, homed)
+                if zone is not None:
+                    raise self.printer.command_error(
+                        refuse_text(REFUSE_BACKSTOP, a, pos, zone))
+                axis = a
+        except self.printer.command_error:
+            raise
+        except Exception as e:
+            # only a command_error may leave here: klippy shuts down on
+            # anything else
+            logging.exception("KRAP: the homing check failed")
+            raise self.printer.command_error(
+                FAULT % (str(e) or type(e).__name__,))
+        self._xy_home_axis = axis
+
+    def _on_home_rails_end(self, *args):
+        self._xy_home_axis = None
+
+    def _on_motor_off(self, *args):
+        # any arguments: some forks send print_time, mainline and Kalico none
+        self._xy_home_axis = None
 
     # ---- cached plan for get_status (read by the KRAP page) --------------
     def _refresh_plan(self):
