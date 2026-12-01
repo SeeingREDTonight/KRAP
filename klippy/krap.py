@@ -31,7 +31,8 @@ INF = float("inf")
 EDGE_PAD = 0.05  # mm kept between planned edges and zone faces (rounding)
 PLACEHOLDER = "krap"
 PROBE_SECTIONS = ("beacon", "probe", "bltouch", "smart_effector",
-                  "probe_eddy_current", "cartographer", "scanner",
+                  "probe_eddy_current", "probe_eddy_ng", "cartographer",
+                  "scanner",
                   "load_cell_probe")
 QGL_NAMES = ("front left", "rear left", "rear right", "front right")
 
