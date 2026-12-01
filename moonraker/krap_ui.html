@@ -128,6 +128,20 @@ button.primary{background:var(--brand);border-color:var(--violet);color:var(--gh
         <span class="muted" id="recalcNote"></span>
       </div>
     </section>
+    <section class="card">
+      <h2>Slicer export</h2>
+      <div class="muted" style="margin-bottom:8px">Red zones as slicer keep-out volumes, margin included. In OrcaSlicer 2.5+, paste into Printer settings &rsaquo; Basic information &rsaquo; Printable space &rsaquo; <b>Toolhead collision volumes</b>: travel moves are routed around them and models can't be placed in them.</div>
+      <div class="snip"><pre id="snipOrca" style="white-space:pre-wrap;word-break:break-all;padding-right:64px"></pre><button data-copy="snipOrca">Copy</button></div>
+      <div class="row" style="margin-top:10px">
+        <button class="primary" id="exportBtn">Export STL + STEP</button>
+        <span class="muted" id="exportNote"></span>
+      </div>
+      <div class="row" id="exportLinks" style="margin-top:8px;display:none">
+        <a href="/server/files/config/krap_zones.stl" download>krap_zones.stl</a>
+        <a href="/server/files/config/krap_zones.step" download>krap_zones.step</a>
+        <a href="/server/files/config/krap_zones_orca.txt" download>krap_zones_orca.txt</a>
+      </div>
+    </section>
   </div>
 </main>
 <script>
@@ -403,6 +417,7 @@ function renderSide() {
   $("qglApplied").innerHTML = used(["quad_gantry_level.points"])
     ? '<span style="color:var(--green)">In use:</span> [quad_gantry_level] points = krap, filled at startup.'
     : 'Not in use. Set points to <code>krap</code> in [quad_gantry_level], or paste:';
+  $("snipOrca").textContent = S.orca_volumes || "# no enabled red zones";
   const names = ["front left", "rear left", "rear right", "front right"];
   $("snipQgl").textContent = S.qgl_points
     ? "[quad_gantry_level]\npoints:\n" + S.qgl_points.map((p, i) =>
@@ -545,6 +560,14 @@ $("recalc").addEventListener("click", async () => {
   $("recalcNote").textContent = "running…";
   try { await gcode("KRAP_CALC"); $("recalcNote").textContent = "done (full output in the console)"; await tick(); }
   catch (e) { $("recalcNote").textContent = "failed: " + e.message; }
+});
+$("exportBtn").addEventListener("click", async () => {
+  $("exportNote").textContent = "exporting…";
+  try {
+    await gcode("KRAP_EXPORT");
+    $("exportNote").textContent = "saved to your config folder";
+    $("exportLinks").style.display = "flex";
+  } catch (e) { $("exportNote").textContent = "failed: " + e.message; }
 });
 document.querySelectorAll("button[data-copy]").forEach(b => b.addEventListener("click", () => {
   const text = $(b.dataset.copy).textContent;

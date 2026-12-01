@@ -106,7 +106,7 @@ if [ "$MODE" = uninstall ]; then
     info "Your config is untouched. Remove these yourself:"
     info "  [include krap.cfg] in printer.cfg (and any 'krap' placeholders)"
     info "  [krap_ui] and [update_manager krap] in moonraker.conf"
-    info "  krap.cfg, krap_qgl.json, krap_mesh.json in $CONFIG_DIR"
+    info "  krap.cfg, krap_qgl.json, krap_mesh.json, krap_zones.* in $CONFIG_DIR"
     restart_services
     exit 0
 fi

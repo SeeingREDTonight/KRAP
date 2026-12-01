@@ -208,6 +208,14 @@ class Machine:
                            sc.getfloat("position_max", note_valid=False)))
         self.travel = Rect(travel[0][0], travel[1][0],
                            travel[0][1], travel[1][1])
+        # Z travel, for exporting zones as solids (open-ended heights)
+        self.z_travel = (0.0, 250.0)
+        if config.has_section("stepper_z"):
+            sz = config.getsection("stepper_z")
+            self.z_travel = (max(0.0, sz.getfloat("position_min", 0.,
+                                                  note_valid=False)),
+                             sz.getfloat("position_max", 250.,
+                                         note_valid=False))
         bmin = krap_cfg.getfloatlist("bed_min", None, count=2)
         bmax = krap_cfg.getfloatlist("bed_max", None, count=2)
         self.bed_defined = bool(bmin or bmax)
@@ -700,6 +708,158 @@ def handler_owner(fn, depth=5):
     return None
 
 
+# ---- slicer / CAD export -------------------------------------------------
+def export_boxes(zones, travel, z_travel):
+    """Zones as finite boxes (name, (x0,y0,z0), (x1,y1,z1), enforce): the
+    shape KRAP enforces (margin included), open sides cut at the travel
+    limits. Zones entirely outside the travel area are left out."""
+    lim_lo = (travel.x0, travel.y0, z_travel[0])
+    lim_hi = (travel.x1, travel.y1, z_travel[1])
+    out = []
+    for z in zones:
+        lo = tuple(max(z.lo[i], lim_lo[i]) for i in range(3))
+        hi = tuple(min(z.hi[i], lim_hi[i]) for i in range(3))
+        if all(hi[i] - lo[i] > 1e-6 for i in range(3)):
+            out.append((z.name, lo, hi, getattr(z, "enforce", "always")))
+    return out
+
+
+def _r(v):
+    return ("%.3f" % v).rstrip("0").rstrip(".")
+
+
+def orca_volumes(boxes, z_travel):
+    """OrcaSlicer "Toolhead collision volumes" (bed_exclude_volumes):
+    'XxY,...' for full height, 'ZMIN..ZMAX;XxY,...' for a Z range, volumes
+    separated by '|'."""
+    parts = []
+    for _name, lo, hi, _e in boxes:
+        poly = ",".join("%sx%s" % (_r(x), _r(y)) for x, y in (
+            (lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1])))
+        zlo = lo[2] > z_travel[0] + 1e-6
+        zhi = hi[2] < z_travel[1] - 1e-6
+        if zlo or zhi:
+            poly = "%s..%s;%s" % (_r(lo[2]) if zlo else "",
+                                  _r(hi[2]) if zhi else "", poly)
+        parts.append(poly)
+    return "|".join(parts)
+
+
+def _box_faces(lo, hi):
+    """Six outward-facing quads (corner index lists, counter-clockwise seen
+    from outside) and the 8 corners of a box."""
+    x0, y0, z0 = lo
+    x1, y1, z1 = hi
+    v = [(x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
+         (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1)]
+    faces = [((0, 3, 2, 1), (0, 0, -1)), ((4, 5, 6, 7), (0, 0, 1)),
+             ((0, 1, 5, 4), (0, -1, 0)), ((2, 3, 7, 6), (0, 1, 0)),
+             ((0, 4, 7, 3), (-1, 0, 0)), ((1, 2, 6, 5), (1, 0, 0))]
+    return v, faces
+
+
+def to_stl(boxes, title="KRAP red zones"):
+    """Binary STL, one closed box per zone."""
+    import struct
+    tris = []
+    for _name, lo, hi, _e in boxes:
+        v, faces = _box_faces(lo, hi)
+        for (a, b, c, d), n in faces:
+            tris.append((n, v[a], v[b], v[c]))
+            tris.append((n, v[a], v[c], v[d]))
+    out = [title.encode()[:80].ljust(80, b" "), struct.pack("<I", len(tris))]
+    for n, p1, p2, p3 in tris:
+        out.append(struct.pack("<12fH", *(n + p1 + p2 + p3 + (0,))))
+    return b"".join(out)
+
+
+def to_step(boxes, title="KRAP red zones"):
+    """STEP AP214 file, one named solid per zone (a manifold B-rep box)."""
+    import time
+    lines = []
+    n = [0]
+
+    def add(text):
+        n[0] += 1
+        lines.append("#%d=%s;" % (n[0], text))
+        return "#%d" % n[0]
+
+    def num(v):
+        t = ("%.6f" % v).rstrip("0")       # STEP reals need the point: "5."
+        return "0." if t in ("0.", "-0.") else t
+
+    def pt(p):
+        return add("CARTESIAN_POINT('',(%s))" % ",".join(num(c) for c in p))
+
+    def dirn(d):
+        return add("DIRECTION('',(%s))" % ",".join(num(c) for c in d))
+
+    app = add("APPLICATION_CONTEXT('core data for automotive mechanical"
+              " design processes')")
+    add("APPLICATION_PROTOCOL_DEFINITION('international standard',"
+        "'automotive_design',2000,%s)" % app)
+    pctx = add("PRODUCT_CONTEXT('',%s,'mechanical')" % app)
+    pdctx = add("PRODUCT_DEFINITION_CONTEXT('part definition',%s,'design')"
+                % app)
+    prod = add("PRODUCT('krap_red_zones','%s','',(%s))" % (title, pctx))
+    add("PRODUCT_RELATED_PRODUCT_CATEGORY('part',$,(%s))" % prod)
+    form = add("PRODUCT_DEFINITION_FORMATION('','',%s)" % prod)
+    pdef = add("PRODUCT_DEFINITION('design','',%s,%s)" % (form, pdctx))
+    pds = add("PRODUCT_DEFINITION_SHAPE('','',%s)" % pdef)
+    lu = add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))")
+    au = add("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))")
+    su = add("(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())")
+    unc = add("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),%s,"
+              "'distance_accuracy_value','confusion accuracy')" % lu)
+    ctx = add("(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_"
+              "ASSIGNED_CONTEXT((%s)) GLOBAL_UNIT_ASSIGNED_CONTEXT((%s,%s,%s))"
+              " REPRESENTATION_CONTEXT('Context #1','3D Context with UNIT"
+              " and UNCERTAINTY'))" % (unc, lu, au, su))
+    origin = add("AXIS2_PLACEMENT_3D('',%s,%s,%s)"
+                 % (pt((0, 0, 0)), dirn((0, 0, 1)), dirn((1, 0, 0))))
+    solids = []
+    for name, lo, hi, _e in boxes:
+        v, faces = _box_faces(lo, hi)
+        vp = [add("VERTEX_POINT('',%s)" % pt(c)) for c in v]
+        edges = {}
+
+        def edge(a, b):
+            key = (min(a, b), max(a, b))
+            if key not in edges:
+                i, j = key
+                d = tuple(v[j][k] - v[i][k] for k in range(3))
+                ln = max(abs(c) for c in d)
+                vec = add("VECTOR('',%s,%s)" % (
+                    dirn(tuple(c / ln for c in d)), num(ln)))
+                line = add("LINE('',%s,%s)" % (pt(v[i]), vec))
+                edges[key] = add("EDGE_CURVE('',%s,%s,%s,.T.)"
+                                 % (vp[i], vp[j], line))
+            return add("ORIENTED_EDGE('',*,*,%s,%s)" % (
+                edges[key], ".T." if a < b and (a, b) == key else ".F."))
+        fs = []
+        for (a, b, c, d), nrm in faces:
+            loop = add("EDGE_LOOP('',(%s))" % ",".join(
+                edge(p, q) for p, q in ((a, b), (b, c), (c, d), (d, a))))
+            bound = add("FACE_OUTER_BOUND('',%s,.T.)" % loop)
+            ref = (1, 0, 0) if abs(nrm[0]) < 0.5 else (0, 1, 0)
+            axis = add("AXIS2_PLACEMENT_3D('',%s,%s,%s)"
+                       % (pt(v[a]), dirn(nrm), dirn(ref)))
+            plane = add("PLANE('',%s)" % axis)
+            fs.append(add("ADVANCED_FACE('',(%s),%s,.T.)" % (bound, plane)))
+        shell = add("CLOSED_SHELL('',(%s))" % ",".join(fs))
+        solids.append(add("MANIFOLD_SOLID_BREP('%s',%s)"
+                          % (name.replace("'", ""), shell)))
+    rep = add("ADVANCED_BREP_SHAPE_REPRESENTATION('%s',(%s),%s)"
+              % (title, ",".join([origin] + solids), ctx))
+    add("SHAPE_DEFINITION_REPRESENTATION(%s,%s)" % (pds, rep))
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+    head = ("ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION(('%s'),'2;1');\n"
+            "FILE_NAME('krap_zones.step','%s',(''),(''),'KRAP','KRAP','');\n"
+            "FILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\n"
+            "ENDSEC;\nDATA;\n" % (title, stamp))
+    return head + "\n".join(lines) + "\nENDSEC;\nEND-ISO-10303-21;\n"
+
+
 def fmt_points(points):
     return "\n" + "\n".join("%.3f, %.3f" % p for p in points)
 
@@ -773,7 +933,7 @@ class KRAP:
         self.gcode = self.printer.lookup_object("gcode")
         for name in ("KRAP_ZONES", "KRAP_SET", "KRAP_TEST", "KRAP_MESH",
                      "KRAP_CALC", "KRAP_QGL_CORNERS",
-                     "KRAP_QGL_LOG"):
+                     "KRAP_QGL_LOG", "KRAP_EXPORT"):
             self.gcode.register_command(
                 name, getattr(self, "cmd_" + name),
                 desc=getattr(self, "cmd_" + name + "_help"))
@@ -1199,6 +1359,9 @@ class KRAP:
             self.plan = {
                 "error": None,
                 "travel": m.travel.as_list(),
+                "orca_volumes": orca_volumes(
+                    export_boxes([z for z in zones if z.enabled], m.travel,
+                                 m.z_travel), m.z_travel),
                 "bed": m.bed.as_list(),
                 "bed_defined": m.bed_defined,
                 "probe_offset": list(m.offset),
@@ -2206,6 +2369,36 @@ class KRAP:
         if extra:
             cmd += " " + " ".join(extra)
         self.gcode.run_script_from_command(cmd)
+
+    cmd_KRAP_EXPORT_help = ("Write the red zones as slicer collision volumes"
+                            " (OrcaSlicer text), STL and STEP files into the"
+                            " config folder")
+
+    def cmd_KRAP_EXPORT(self, gcmd):
+        m = self.machine
+        boxes = export_boxes([z for z in self.zones.values() if z.enabled],
+                             m.travel, m.z_travel)
+        if not boxes:
+            raise gcmd.error("KRAP: no enabled red zones to export")
+        folder = os.path.dirname(self.qgl_file) if self.qgl_file else None
+        if not folder:
+            raise gcmd.error("KRAP: can't find the config folder")
+        orca = orca_volumes(boxes, m.z_travel)
+        files = {"krap_zones_orca.txt": (orca + "\n").encode(),
+                 "krap_zones.stl": to_stl(boxes),
+                 "krap_zones.step": to_step(boxes).encode()}
+        for name, data in files.items():
+            path = os.path.join(folder, name)
+            with open(path + ".tmp", "wb") as f:
+                f.write(data)
+            os.replace(path + ".tmp", path)
+        gcmd.respond_info(
+            "KRAP: exported %d zone(s), margin included, open sides cut at the"
+            " travel limits (Z 0-%.0f)\n"
+            "  OrcaSlicer 2.5+: Printer settings > Basic information >"
+            " Printable space > Toolhead collision volumes:\n  %s\n"
+            "  files in the config folder: %s"
+            % (len(boxes), m.z_travel[1], orca, ", ".join(sorted(files))))
 
     cmd_KRAP_QGL_LOG_help = ("Show recent QGL runs logged by KRAP (needs"
                              " qgl_log: True) and check each Z motor for"
