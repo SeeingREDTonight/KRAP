@@ -23,6 +23,7 @@
 import logging
 import math
 import re
+import sys
 import time
 import os
 
@@ -35,6 +36,16 @@ PROBE_SECTIONS = ("beacon", "probe", "bltouch", "smart_effector",
                   "scanner",
                   "load_cell_probe")
 QGL_NAMES = ("front left", "rear left", "rear right", "front right")
+DECLINE_NOTICE = ("KRAP: bed_mesh won't rapid-scan with %s here, so KRAP"
+                  " meshes around the zones without it.")
+DECLINE_EDDY_TIP = (" On mainline Klipper, eddy-ng's install.sh patches"
+                    " bed_mesh.py to allow it.")
+
+
+def rapid_scan_probe_ok(name):
+    """True if KRAP may take over a rapid scan with this probe: mainline's
+    own eddy probe, or any eddy probe (eddy-ng)."""
+    return name.startswith("probe_eddy_current") or "eddy" in name
 
 
 # ---- red zone geometry ---------------------------------------------------
@@ -1140,6 +1151,7 @@ class KRAP:
         self.kin = None
         self.plan = {}
         self.last_mesh = None
+        self._rapid_decline_told = False
         self.speed_test = None      # last scan speed test, this session
         self.scan_tests = {}        # last mesh experiments, this session
         self.applied = {}
@@ -2344,6 +2356,30 @@ class KRAP:
             return "klipper", bmc, pm
         return None
 
+    def _eddy_bed_mesh_patched(self, pm):
+        """True if bed_mesh.py carries eddy-ng's installer marker. False if
+        the file can't be read."""
+        try:
+            path = getattr(sys.modules.get(type(pm).__module__), "__file__",
+                           None)
+            if not path:
+                return False
+            with open(path, "r") as f:
+                return "#eddy-ng" in f.read()
+        except Exception:
+            return False
+
+    def _decline_rapid(self, gcmd, probe_name, eddy_tip):
+        """Tell the user, once per klippy session, that the mesh falls back
+        to stitched scans. Returns False for the caller to return."""
+        if not self._rapid_decline_told:
+            self._rapid_decline_told = True
+            msg = DECLINE_NOTICE % probe_name
+            if eddy_tip:
+                msg += DECLINE_EDDY_TIP
+            gcmd.respond_info(msg)
+        return False
+
     def _rapid_mesh(self, gcmd, zones):
         """Full-bed METHOD=rapid_scan on Klipper/Kalico's own bed mesh: KRAP
         supplies the scan path (reachable points only, routed around the
@@ -2366,7 +2402,7 @@ class KRAP:
                 name = pprobe.get_status(None).get("name", "")
             except Exception:
                 return False
-            if not name.startswith("probe_eddy_current"):
+            if not rapid_scan_probe_ok(name):
                 return False
         elif not hasattr(getattr(pprobe, "mcu_probe", None),
                          "begin_collect_distance"):
@@ -2380,13 +2416,20 @@ class KRAP:
         plan = self.plan_rapid(pts, None, zones)
         if plan is None or len(plan["reached"]) == len(pts):
             return False
+        # mainline's bed_mesh only rapid-scans with probe_eddy_current;
+        # eddy-ng's installer patches that gate. Decline before anything
+        # moves, rather than let bed_mesh probe point by point.
+        if kind == "klipper" and not name.startswith("probe_eddy_current") \
+                and not self._eddy_bed_mesh_patched(obj):
+            return self._decline_rapid(gcmd, name, True)
         params = gcmd.get_command_parameters()
         profile = params.get("PROFILE", "default")
         skip = ("PROFILE", "MESH_MIN", "MESH_MAX", "PROBE_COUNT", "ADAPTIVE",
                 "ADAPTIVE_MARGIN")
         extra = " ".join("%s=%s" % kv for kv in params.items()
                          if kv[0].upper() not in skip)
-        state = {"used": False, "plan": None, "points": None}
+        state = {"used": False, "plan": None, "points": None,
+                 "fell_back": False}
         zones_now = zones
 
         def is_probe_mode(mode):
@@ -2488,10 +2531,19 @@ class KRAP:
                 if zres is not None:
                     full.append(zres)
                 return orig_fin(full)
+
+            def no_point_probe(*args, **kwargs):
+                # bed_mesh decided not to rapid-scan and is about to probe
+                # point by point (into the red zones): do nothing, note it,
+                # and let _rapid_mesh decline once the command returns
+                state["fell_back"] = True
             pm.iter_rapid_path = it
             rsh.finalize_callback = fin
+            pm.probe_helper.start_probe = no_point_probe
+            ph = pm.probe_helper
             restore = [lambda: pm.__dict__.pop("iter_rapid_path", None),
-                       lambda: setattr(rsh, "finalize_callback", orig_fin)]
+                       lambda: setattr(rsh, "finalize_callback", orig_fin),
+                       lambda: ph.__dict__.pop("start_probe", None)]
         gcmd.respond_info(
             "KRAP: rapid scan around the red zones, %d of %d points on the"
             " path" % (len(plan["reached"]), len(pts)))
@@ -2511,6 +2563,8 @@ class KRAP:
         finally:
             for f in restore:
                 f()
+        if state["fell_back"]:
+            return self._decline_rapid(gcmd, name, True)
         if not state["used"]:
             gcmd.respond_info("KRAP: bed mesh did not use rapid scan; mesh"
                               " left as Klipper made it")
