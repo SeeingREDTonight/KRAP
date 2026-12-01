@@ -514,10 +514,13 @@ Change the preferences with `side` (front, back, left, right, any), `align` (`be
 | `krap` | the emoji pile, outlined flat: three rounded tiers and a tip, about 20 mm wide | wider and taller | wider and taller |
 | `krap_3d` | a real little pile without moving in X or Y: three dabs in one spot, each extruded while the nozzle rises, biggest first (`pile_amount`, 12 mm of filament) | more filament, taller tiers | more filament, taller tiers |
 | `svg` | your own drawing from `svg_file` | bigger (`svg_scale`) | bigger (`svg_scale`) |
+| `excit3d` | the Excit3D logo: nozzle, lettering and swoosh, `svg_size` wide (30 mm, about 53 mm of filament) | bigger (`svg_scale`) | bigger (`svg_scale`) |
 
 With scaling off, the line and squiggle are `amount` long (30 mm, like KAMP), and everything else is the middle size.
 
-`svg` draws every outline in the file (paths, polygons, circles, rectangles and so on, with transforms), scaled so its largest side is `svg_size` mm. That's how to purge a printer logo: export it as an SVG and point `svg_file` at it. KRAP doesn't ship any logos.
+`svg` draws every outline in the file (paths, polygons, circles, rectangles and so on, with transforms), scaled so its largest side is `svg_size` mm. That's how to purge a printer logo: export it as an SVG and point `svg_file` at it.
+
+`excit3d` is built in, so it needs no file. It's drawn in a set order so the detail comes out clean: the swoosh first, as one thick line (as wide as the swoosh plus a line, about 0.9 mm at 30 mm, drawn slower so the flow stays the same) from its right end to the left, which is where the hotend finishes priming; then the nozzle, which starts right where the swoosh ends; then the lettering in reading order, E x c i t 3 D. The swoosh still touches the letters, as it does in the logo. Logos always stay the right way up (it only turns if you give `DIRECTION=`).
 
 `krap_3d` stands about 2.5 mm off the bed and takes about 2.5 seconds at a 12 mm³/s flow rate. The plastic decides its exact shape, so every pile is a little different. It's placed like any other purge, away from the print, and afterwards KRAP lifts straight up to snap it off the nozzle instead of wiping.
 
