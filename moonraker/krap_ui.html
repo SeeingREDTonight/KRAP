@@ -159,12 +159,13 @@ const LAYERS = [
   {id:"last",    label:"Last mesh",    color:"var(--pink)",     on:true},
   {id:"qgl",     label:"QGL points",   color:"var(--flare)",    on:true},
   {id:"objects", label:"Print objects",color:"var(--green)",    on:true},
+  {id:"purge",   label:"Purge (last planned)", color:"#ffd166", on:true},
   {id:"head",    label:"Toolhead",     color:"var(--ghost)",    on:true},
 ];
 const layerOn = Object.fromEntries(LAYERS.map(l => [l.id, l.on]));
 try { Object.assign(layerOn, JSON.parse(localStorage.getItem("krap.layers") || "{}")); } catch (e) {}
 
-let S = null, TH = null, EO = null, BM = null, view = null;
+let S = null, TH = null, EO = null, BM = null, PG = null, view = null;
 const $ = id => document.getElementById(id);
 const f = (v, d = 2) => (v === null || v === undefined) ? "—" : Number(v).toFixed(d);
 const rectTxt = r => r ? `X ${f(r[0])}–${f(r[2])} · Y ${f(r[1])}–${f(r[3])}` : "—";
@@ -172,7 +173,7 @@ const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":
 
 // ---------- Moonraker ----------
 async function query() {
-  const url = "/printer/objects/query?krap&toolhead=position,homed_axes,axis_minimum,axis_maximum&exclude_object=objects,current_object&bed_mesh=profile_name,mesh_min,mesh_max,probed_matrix";
+  const url = "/printer/objects/query?krap&toolhead=position,homed_axes,axis_minimum,axis_maximum&exclude_object=objects,current_object&bed_mesh=profile_name,mesh_min,mesh_max,probed_matrix&krap_purge";
   const res = await fetch(url, {cache: "no-store"});
   if (res.status === 401 || res.status === 403)
     throw new Error("Moonraker refused the request (" + res.status + "). Add this computer to trusted_clients in moonraker.conf.");
@@ -196,6 +197,7 @@ async function tick() {
     const st = await query();
     S = st.krap; TH = st.toolhead || null; EO = st.exclude_object || null;
     BM = st.bed_mesh || null;
+    PG = st.krap_purge || null;
     showMsg(S.error ? "KRAP plan error: " + S.error : "");
     render();
     renderHeightmap();
@@ -289,6 +291,16 @@ function render() {
       const cur = EO.current_object === o.name;
       g += `<polygon points="${pts}" fill="rgba(95,227,161,${cur ? .35 : .15})" stroke="#5fe3a1" stroke-width="${sw(1.2)}"><title>${esc(o.name)}</title></polygon>`;
     }
+  }
+
+  if (layerOn.purge && PG && PG.purge && PG.purge.strokes) {
+    const P = PG.purge;
+    for (const st of P.strokes) {
+      const pts = st.map(p => `${sx(p[0])},${sy(p[1])}`).join(" ");
+      g += `<polyline points="${pts}" fill="none" stroke="#ffd166" stroke-width="${sw(2.2)}" stroke-linejoin="round" stroke-linecap="round"><title>purge: ${esc(P.shape)} (${esc(P.where)}, ${esc(P.direction)}), ${P.filament} mm of filament</title></polyline>`;
+    }
+    const s0 = P.strokes[0][0];
+    g += `<circle cx="${sx(s0[0])}" cy="${sy(s0[1])}" r="${sw(3.5)}" fill="#ffd166"><title>purge start</title></circle>`;
   }
 
   for (const [name, z] of Object.entries(S.zones || {})) {
