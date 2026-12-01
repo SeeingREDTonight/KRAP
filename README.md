@@ -276,10 +276,6 @@ probing: allow
 
 **Only use it if the toolhead really clears the obstacle** at your probing height: `horizontal_move_z` in `[bed_mesh]` and `[quad_gantry_level]`, and the scan height for scanning probes. Check by moving the nozzle over it at that height before trusting it. The exemption covers `BED_MESH_CALIBRATE` (when `override_bed_mesh` is on), `KRAP_MESH` and `QUAD_GANTRY_LEVEL`.
 
-### Scanning around obstacles
-
-A continuous scan doesn't have to give up on rows an obstacle cuts in two. Where a zone sits in the middle of an edge, like a wiper, KRAP scans the stretch on one side, detours around the zone along a clear row, scans the other side, then carries on. Only the points the probe truly can't reach are filled in. This works for Beacon scans and for `rapid_scan` probes.
-
 ### Obstacles that are only low down
 
 If something only sticks up a little (a bed clip, a purge bucket), add `z_max` so the zone only applies below that height:
@@ -377,6 +373,16 @@ With `override_bed_mesh: True` (the default), **every** `BED_MESH_CALIBRATE` goe
 - **`multi`**: several rectangular meshes, each clear of the zones, stitched into one, then the gaps are filled the same way. Used automatically for probes that can't do a continuous scan.
 - **`single`**: one plain rectangle, the largest the probe can reach without entering a zone. No filling.
 
+### Scanning around obstacles
+
+A continuous scan doesn't have to give up on rows an obstacle cuts in two. Where a zone sits in the middle of an edge, like a wiper, KRAP scans the stretch on one side, detours around the zone along a clear row, scans the other side, then carries on. Only the points the probe truly can't reach are filled in. This works for Beacon scans and for `rapid_scan` probes.
+
+### Zones the probe can pass over
+
+By default the mesh plans around **every** zone, including [printing-only](#zones-that-only-apply-while-printing) ones, because meshing usually runs inside `PRINT_START`, while the print is already running. If the toolhead clears a zone at probing height, such as a low wiper, add `probing: allow` to it. The mesh then measures straight over it, and the zone doesn't block the mesh's moves. See [Letting the probe pass over a zone](#letting-the-probe-pass-over-a-zone).
+
+### The result
+
 Whichever mode is used, the result is a normal Klipper mesh profile that Mainsail displays as usual. Mainsail can't tell which points were filled in, so use the [KRAP page's heightmap](#the-krap-page) for that.
 
 Beacon users keep Beacon's features: multiple passes (`mesh_runs`), averaging, zero reference and so on. KRAP only changes where the probe goes.
@@ -387,7 +393,7 @@ Beacon users keep Beacon's features: multiple passes (`mesh_runs`), averaging, z
 
 ### Safe probe points
 
-`points: krap` in `[quad_gantry_level]` places the four QGL probe points as far apart as possible, with the probe inside the bed and the **nozzle** (QGL moves the nozzle, not the probe) clear of every zone. `KRAP_CALC` prints them if you'd rather paste numbers.
+`points: krap` in `[quad_gantry_level]` places the four QGL probe points as far apart as possible, with the probe inside the bed and the **nozzle** (QGL moves the nozzle, not the probe) clear of every zone. `KRAP_CALC` prints them if you'd rather paste numbers. Zones with `probing: allow` are ignored here too, and don't block QGL's moves.
 
 ### Learning the gantry corners (optional)
 
@@ -443,8 +449,8 @@ Orca doesn't check moves inside firmware macros such as `PRINT_START`. That's st
 
 Open **KRAP** in Mainsail's sidebar, or go to `http://<printer>/server/krap`.
 
-- **Map:** travel, bed, probe reach, red zones, the planned mesh (scan path or scan rectangles, with filled-in points marked), the last mesh, QGL points (nozzle and probe), print objects and the toolhead, live. Hover for coordinates and whether that spot is blocked.
-- **Red zones:** turn zones on and off without a restart. Turning one off asks for confirmation.
+- **Map:** travel, bed, probe reach, red zones (printing-only ones in amber: hatched while enforced, dashed while not), the planned mesh (scan path or scan rectangles, with filled-in points marked), the last mesh, QGL points (nozzle and probe), print objects and the toolhead, live. Hover for coordinates and whether that spot is blocked.
+- **Red zones:** turn zones on and off without a restart. Turning one off asks for confirmation. Printing-only zones are tagged "while printing" and say whether they're enforced right now; zones with `probing: allow` are tagged "probing passes over".
 - **Machine / Mesh plan / QGL points:** what KRAP planned and where each value came from, with ready-to-paste config.
 - **Slicer export:** the zones as OrcaSlicer collision volumes, ready to copy, and a button that writes the bed shape, bed model and CAD files.
 - **Heightmap:** the loaded mesh profile, top-down, with the slope-filled points left out. The colour scale and the range only use measured points. Hover for values; tick the box to show the filled points hatched.
