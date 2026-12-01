@@ -2779,6 +2779,14 @@ class KRAP:
                 mode = "krap"
         if mode in ("beacon", "stock"):
             extra += ["ADAPTIVE=1", "ADAPTIVE_MARGIN=%s" % (margin,)]
+        if mode == "beacon" and "PROBE_COUNT" not in params and \
+                not self.mesh_spacing:
+            # Beacon scales its point count by how much ADAPTIVE shrinks the
+            # area it's given, and we already hand it the print's area, so
+            # it would scan the full count there: scale it ourselves
+            cnt = self._scaled_count(mesh)
+            if cnt:
+                extra.append("PROBE_COUNT=%d,%d" % cnt)
         elif mode == "krap":
             if "PROBE_COUNT" not in params and not self.mesh_spacing:
                 cnt = self._scaled_count(mesh)
@@ -2789,7 +2797,7 @@ class KRAP:
                 # keep this mesh away from the default profile.
                 extra.append("PROFILE=krap_adaptive")
         if self.mesh_spacing and "PROBE_COUNT" not in params and \
-                mode not in ("beacon", "stock"):
+                mode != "stock":
             cnt = [max(3, int(round(span / sp)) + 1) for span, sp in
                    ((mesh.x1 - mesh.x0, self.mesh_spacing[0]),
                     (mesh.y1 - mesh.y0, self.mesh_spacing[1]))]
