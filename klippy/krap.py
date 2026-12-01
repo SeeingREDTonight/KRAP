@@ -154,6 +154,36 @@ def find_hit(zones, start, end, naxes=3):
     return None
 
 
+def sweep_hit(zones, axis, a_start, a_end, pos, use_z, far_limit=None):
+    """The first zone a homing sweep along `axis` (0 or 1) from a_start to
+    a_end crosses; the other coordinates come from pos = (x, y, z). Judged
+    in 3D when use_z, else in X/Y. far_limit is the travel-limit start,
+    given only when the axis is unhomed: a zone face at or beyond it is
+    treated as open, since the real start is somewhere short of it."""
+    naxes = 3 if use_z else 2
+    start, end = list(pos[:3]), list(pos[:3])
+    start[axis], end[axis] = a_start, a_end
+    for z in zones:
+        lo, hi = list(z.lo), list(z.hi)
+        if far_limit is not None:
+            if a_start <= a_end and lo[axis] <= far_limit:
+                lo[axis] = -INF
+            elif a_start > a_end and hi[axis] >= far_limit:
+                hi[axis] = INF
+        # z.lo/z.hi already include the margin; Box() takes them as is
+        if Box(z.name, lo, hi).blocks(start, end, naxes):
+            return z
+    return None
+
+
+def fmt_range(zone, axis):
+    """A zone's range on one axis for a message, e.g. X60.00..150.00."""
+    def fmt(v):
+        return "-" if v in (INF, -INF) else "%.2f" % v
+    return "%s%s..%s" % (AXES[axis].upper(), fmt(zone.lo[axis]),
+                         fmt(zone.hi[axis]))
+
+
 # ---- planner geometry ----------------------------------------------------
 # what a mesh scan prints as it goes (Beacon, bed_mesh, rapid scans): the
 # scan tests keep these out of the console
@@ -2023,6 +2053,22 @@ class KRAP:
         except Exception:
             logging.exception("KRAP: could not read print_stats")
             return True                     # fail safe: enforce
+
+    def _homing_zones(self):
+        """Enabled zones that apply to a home now. Ignores "probing":
+        homing isn't a mesh."""
+        guard = None
+        out = []
+        for z in self.zones.values():
+            if not z.enabled:
+                continue
+            if z.enforce != "always":
+                if guard is None:
+                    guard = self._printing_guard()
+                if not guard:
+                    continue
+            out.append(z)
+        return out
 
     def _active_hit(self, start, end, accept=None):
         """(zone, None) for the zone a move would be blocked by now, or
