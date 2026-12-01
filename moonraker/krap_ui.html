@@ -225,6 +225,8 @@ function render() {
   let g = `<defs>
     <pattern id="hatch" width="${8*k}" height="${8*k}" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
       <line x1="0" y1="0" x2="0" y2="${8*k}" stroke="#e5374f" stroke-width="${2.2*k}" stroke-opacity=".55"/></pattern>
+    <pattern id="hatchP" width="${8*k}" height="${8*k}" patternUnits="userSpaceOnUse" patternTransform="rotate(-45)">
+      <line x1="0" y1="0" x2="0" y2="${8*k}" stroke="#ffb347" stroke-width="${2.2*k}" stroke-opacity=".55"/></pattern>
     <pattern id="grid" width="50" height="50" patternUnits="userSpaceOnUse" x="${sx(0) % 50}" y="${sy(0) % 50}">
       <path d="M50 0H0V50" fill="none" stroke="#2a1d42" stroke-width="${sw(1)}"/></pattern>
   </defs>`;
@@ -274,8 +276,10 @@ function render() {
 
   for (const [name, z] of Object.entries(S.zones || {})) {
     const b = zoneBox(z);
-    const on = z.enabled && S.enabled;
-    g += rectEl(b, `fill="${on ? "url(#hatch)" : "none"}" stroke="#e5374f" stroke-width="${sw(2)}" ${on ? "" : `stroke-dasharray="${sw(6)} ${sw(4)}" stroke-opacity=".6"`}`);
+    const pz = z.enforce === "printing";
+    const on = z.enabled && S.enabled && (!pz || S.printing_guard);
+    const col = pz ? "#ffb347" : "#e5374f";
+    g += rectEl(b, `fill="${on ? (pz ? "url(#hatchP)" : "url(#hatch)") : "none"}" stroke="${col}" stroke-width="${sw(2)}" ${on ? "" : `stroke-dasharray="${sw(6)} ${sw(4)}" stroke-opacity=".6"`}`);
     // label just past the zone's inner face, anchored away from the map edge
     const x0 = clampX(b[0]), x1 = clampX(b[2]), y0 = clampY(b[1]), y1 = clampY(b[3]);
     let lx = (x0 + x1) / 2, anchor = "middle";
@@ -283,7 +287,7 @@ function render() {
     else if (x1 >= view.x1) { lx = x1 - 4*k; anchor = "end"; }
     let ly = y1 + 5*k, base = "auto";               // above the zone
     if (y1 >= view.y1) { ly = y0 - 5*k; base = "hanging"; }  // zone reaches the top: below it
-    g += `<text x="${sx(lx)}" y="${sy(ly)}" fill="#ff8a9b" font-size="${11*k}" font-family="JetBrains Mono,monospace" text-anchor="${anchor}" dominant-baseline="${base}">${esc(name)}</text>`;
+    g += `<text x="${sx(lx)}" y="${sy(ly)}" fill="${pz ? "#ffc878" : "#ff8a9b"}" font-size="${11*k}" font-family="JetBrains Mono,monospace" text-anchor="${anchor}" dominant-baseline="${base}">${esc(name)}${pz ? " (printing)" : ""}</text>`;
   }
 
   const off = S.probe_offset || [0, 0];
@@ -344,7 +348,7 @@ function renderSide() {
 
   const zones = Object.entries(S.zones || {});
   $("zoneSummary").textContent = `${zones.length} zone${zones.length === 1 ? "" : "s"} · margin ${f(S.margin, 1)} mm`;
-  const key = JSON.stringify(zones) + S.enabled;
+  const key = JSON.stringify(zones) + S.enabled + S.printing_guard;
   if (key !== zonesKey) {
     zonesKey = key;
     $("zones").innerHTML = zones.length ? zones.map(([n, z]) => {
@@ -355,7 +359,9 @@ function renderSide() {
         if (hi === null) return `${A} &gt; ${f(lo)}`;
         return `${A} ${f(lo)}–${f(hi)}`;
       }).filter(Boolean).join(" · ");
-      return `<div class="zone"><div class="grow"><div class="nm">${esc(n)}</div><div class="bd">${parts}</div></div>
+      const badge = z.enforce === "printing"
+        ? ` <span class="chip" style="font-size:10.5px;padding:1px 7px;border-color:rgba(255,179,71,.5);color:#ffb347">while printing${S.printing_guard ? " · enforced now" : " · not now"}</span>` : "";
+      return `<div class="zone"><div class="grow"><div class="nm">${esc(n)}${badge}</div><div class="bd">${parts}</div></div>
         <label class="tog" title="Enforce ${esc(n)}"><input type="checkbox" data-zone="${esc(n)}" ${z.enabled ? "checked" : ""}><span></span></label></div>`;
     }).join("") : `<div class="muted">No [krap_redzone] sections configured.</div>`;
     $("zones").querySelectorAll("input[data-zone]").forEach(cb => cb.addEventListener("change", () => setZone(cb, cb.dataset.zone)));
@@ -557,9 +563,13 @@ $("map").addEventListener("pointermove", ev => {
   const p = pt.matrixTransform(svg.getScreenCTM().inverse());
   const x = p.x + view.x0, y = view.y1 - p.y;
   const off = S.probe_offset || [0, 0];
-  const hit = Object.entries(S.zones || {}).find(([, z]) => z.enabled && inside(z, x, y));
+  const hits = Object.entries(S.zones || {}).filter(([, z]) => z.enabled && S.enabled && inside(z, x, y));
+  const now = hits.find(([, z]) => z.enforce !== "printing" || S.printing_guard);
+  const later = hits.find(([, z]) => z.enforce === "printing");
   $("readout").innerHTML = `nozzle X ${f(x, 1)} Y ${f(y, 1)} · probe X ${f(x + off[0], 1)} Y ${f(y + off[1], 1)} · ` +
-    (hit ? `<span class="blk">blocked by ${esc(hit[0])}</span>` : `<span class="clr">clear</span>`);
+    (now ? `<span class="blk">blocked by ${esc(now[0])}</span>`
+         : later ? `<span class="clr">clear now</span> · <span style="color:#ffb347">blocked by ${esc(later[0])} while printing</span>`
+         : `<span class="clr">clear</span>`);
 });
 $("map").addEventListener("pointerleave", () => $("readout").textContent = "Hover the map for coordinates.");
 

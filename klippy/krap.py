@@ -63,11 +63,14 @@ def parse_zone(config):
 class Box:
     """Open axis-aligned box: its faces are the last allowed positions."""
 
-    def __init__(self, name, lo, hi, enabled=True):
+    def __init__(self, name, lo, hi, enabled=True, enforce="always"):
         self.name = name
         self.cfg_lo, self.cfg_hi = tuple(lo), tuple(hi)
         self.lo, self.hi = self.cfg_lo, self.cfg_hi
         self.enabled = enabled
+        # "always", or "printing": only while a print is actively running
+        # (not standby or paused), e.g. a nozzle wiper
+        self.enforce = enforce
 
     def apply_margin(self, margin):
         self.lo = tuple(v - margin for v in self.cfg_lo)
@@ -115,7 +118,7 @@ class Box:
                         if (self.lo[i], self.hi[i]) != (-INF, INF))
 
     def get_status(self, eventtime=None):
-        st = {"enabled": self.enabled}
+        st = {"enabled": self.enabled, "enforce": self.enforce}
         for i, a in enumerate(AXES):
             # None instead of inf so Moonraker can JSON-encode it
             st[a + "_min"] = None if self.lo[i] == -INF else self.lo[i]
@@ -728,6 +731,7 @@ class KRAP:
         self.max_scans = config.getint("max_scans", 4, minval=1, maxval=8)
         # off by default: nothing is recorded unless the owner opts in
         self.qgl_log = config.getboolean("qgl_log", False)
+        self.print_stats = None
         self.qgl_file = config.get("qgl_data_file", None)
         if self.qgl_file is None:
             try:
@@ -861,6 +865,11 @@ class KRAP:
             self._wrap_bed_mesh()
         if self.qgl_log:
             self._wrap_qgl()
+        self.print_stats = self.printer.lookup_object("print_stats", None)
+        if self.print_stats is None and any(
+                z.enforce == "printing" for z in self.zones.values()):
+            logging.warning("KRAP: no print_stats ([virtual_sdcard]):"
+                            " 'enforce: printing' zones are never enforced")
         self._refresh_plan()
 
     # ---- slope-filled point masks (for the heightmap preview) -------------
@@ -1101,7 +1110,39 @@ class KRAP:
         self.zones[zone.name] = zone
 
     def _zone_list(self):
+        """Zones the planner (mesh, QGL) avoids: all of them, printing-only
+        ones included, because meshing and QGL usually run inside
+        PRINT_START, while the print is already running."""
         return list(self.zones.values())
+
+    def _printing_guard(self):
+        """True when "enforce: printing" zones apply right now: only while
+        a print is actively running (not standby, paused or finished)."""
+        if self.print_stats is None:
+            return False
+        try:
+            st = self.print_stats.get_status(self.reactor.monotonic())
+            return st.get("state") == "printing"
+        except Exception:
+            logging.exception("KRAP: could not read print_stats")
+            return True                     # fail safe: enforce
+
+    def _active_hit(self, start, end):
+        """(zone, None) for the zone a move would be blocked by now, or
+        (None, zone) when only a printing-only zone that is off is hit."""
+        guard = None
+        idle_hit = None
+        for z in self.zones.values():
+            if not z.enabled or not z.blocks(start, end):
+                continue
+            if z.enforce == "always":
+                return z, None
+            if guard is None:
+                guard = self._printing_guard()
+            if guard:
+                return z, None
+            idle_hit = idle_hit or z
+        return None, idle_hit
 
     def _handle_connect(self):
         self.toolhead = self.printer.lookup_object("toolhead")
@@ -1139,7 +1180,7 @@ class KRAP:
     def _check_move(self, move):
         if not self.enabled or not self.zones:
             return
-        zone = find_hit(self._zone_list(), move.start_pos, move.end_pos)
+        zone, _idle = self._active_hit(move.start_pos, move.end_pos)
         if zone is None:
             return
         # Positions are meaningless until the axes are homed; only pay for
@@ -1238,6 +1279,7 @@ class KRAP:
             "zones": {n: z.get_status() for n, z in self.zones.items()},
             "last_mesh": self.last_mesh,
             "mesh_masks": self.mesh_masks,
+            "printing_guard": self._printing_guard(),
         }
         st.update(self.plan)
         return st
@@ -1256,9 +1298,15 @@ class KRAP:
                  % ("ENABLED" if self.enabled else "DISABLED", self.margin)]
         if not self.zones:
             lines.append("  (none configured)")
+        guard = self._printing_guard()
         for z in self.zones.values():
-            lines.append("  %s [%s] %s" % (z.name, "on" if z.enabled
-                                            else "off", z.describe()))
+            mode = ""
+            if z.enforce == "printing":
+                mode = " (while printing: %s)" % ("enforced now" if guard
+                                                  else "not now")
+            lines.append("  %s [%s] %s%s" % (z.name, "on" if z.enabled
+                                              else "off", z.describe(), mode))
+
         gcmd.respond_info("\n".join(lines))
 
     cmd_KRAP_SET_help = ("Enable/disable KRAP globally or one zone:"
@@ -1287,10 +1335,13 @@ class KRAP:
                  for i, a in enumerate(AXES)]
         end = [gcmd.get_float(a.upper(), start[i])
                for i, a in enumerate(AXES)]
-        zone = find_hit(self._zone_list(), start, end)
+        zone, idle = self._active_hit(start, end)
         path = "(%.2f, %.2f, %.2f) -> (%.2f, %.2f, %.2f)" % (
             tuple(start) + tuple(end))
-        if zone is None:
+        if zone is None and idle is not None:
+            gcmd.respond_info("KRAP: clear now %s, but '%s' blocks it while"
+                              " printing" % (path, idle.name))
+        elif zone is None:
             gcmd.respond_info("KRAP: clear %s" % path)
         else:
             gcmd.respond_info("KRAP: BLOCKED by '%s' %s" % (zone.name, path))

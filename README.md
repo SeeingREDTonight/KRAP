@@ -137,6 +137,7 @@ So the zone for a front-left corner obstacle is just two numbers: "left of X19 *
 | back-left corner | `x_max`, `y_min` |
 | back-right corner | `x_min`, `y_min` |
 | along the whole front edge | `y_max` only |
+| partway along an edge (a wiper) | `x_min`, `x_max`, plus `y_max` (front) or `y_min` (back) |
 | an island in the middle | `x_min`, `x_max`, `y_min`, `y_max` |
 
 ### Before you start
@@ -225,6 +226,34 @@ The second move should be refused with an error starting `KRAP: move enters red 
 
 Finally open the KRAP page: the zone should be drawn as a red hatched box exactly where the obstacle is.
 
+### Example: a wiper on the front edge
+
+A nozzle wiper 40 mm wide and 10 mm deep, in the middle of the front edge of a 337 mm wide bed. It doesn't reach a corner, so it needs **both** side edges: `x_min` for its left edge and `x_max` for its right. Its front is the edge of the machine, so only the back edge (`y_max`) is needed in Y.
+
+```ini
+[krap_redzone wiper]
+x_min: 148.5    # left edge:  168.5 - 20
+x_max: 188.5    # right edge: 168.5 + 20
+y_max: 10       # back edge; no y_min, so it runs to the front of the machine
+enforce: printing
+```
+
+To measure one, find each edge in turn as in the steps above. Line up in front of or beside the wiper, then jog towards it on one axis at a time: towards it in X from the left (gives `x_min`), from the right (`x_max`), and towards the front in Y from behind it (`y_max`).
+
+### Zones that only apply while printing
+
+Some things should only be off-limits to the print itself. A wiper is the obvious one: start, end and filament-change macros need to reach it, but the print must never touch it. Add `enforce: printing` to the zone:
+
+- **While a print is actively running**, the zone is enforced like any other, including inside macros the print file calls, such as `PRINT_START`.
+- **At any other time** (standby, paused, complete, cancelled or error), the zone is off, so any macro or manual move can reach it. That includes filament changes and parking, because a paused print counts as not printing.
+
+Things to know:
+
+- **A wipe inside `PRINT_START` is blocked.** The print is already running when the slicer's start code calls it. Do the wipe before starting the print, or after a `PAUSE`.
+- **Mesh and QGL planning still avoid the zone**, because they usually run inside `PRINT_START`, while the zone is enforced.
+- The KRAP page draws these zones in amber, hatched while they're enforced and dashed while they aren't, and `KRAP_ZONES` and `KRAP_TEST` say whether they apply right now.
+- They rely on `print_stats`, which Klipper only has with `[virtual_sdcard]`. Without it, printing-only zones are never enforced.
+
 ### Obstacles that are only low down
 
 If something only sticks up a little (a bed clip, a purge bucket), add `z_max` so the zone only applies below that height:
@@ -275,6 +304,8 @@ Everything lives in `krap.cfg`. Every `[krap]` option is optional.
 [krap_redzone front_left]
 x_max: 19
 y_max: 27
+#z_min / z_max            # leave out = every height
+#enforce: always          # or "printing": only while a print is running
 #enabled: True            # start disabled with False
 ```
 
@@ -365,9 +396,9 @@ The page only uses Moonraker's normal printer API. If it says Moonraker refused 
 
 | Command | What it does |
 |---|---|
-| `KRAP_ZONES` | list the red zones (margin included) and whether each is enforced |
+| `KRAP_ZONES` | list the red zones (margin included), whether each is on, and whether printing-only zones apply right now |
 | `KRAP_SET ENABLE=0\|1 [ZONE=name]` | turn all zones, or one zone, off or on until restart |
-| `KRAP_TEST X= Y= [Z=] [X0= Y0= Z0=]` | check whether a move (from the current position, or from X0/Y0/Z0) would enter a zone, without moving |
+| `KRAP_TEST X= Y= [Z=] [X0= Y0= Z0=]` | check whether a move (from the current position, or from X0/Y0/Z0) would enter a zone, without moving; also says if a printing-only zone would block it during a print |
 | `KRAP_CALC` | print the plan: probe reach, mesh area, QGL points, filled placeholders |
 | `KRAP_MESH [ADAPTIVE=1] [...]` | red-zone-safe mesh; the same as `BED_MESH_CALIBRATE` when `override_bed_mesh` is on |
 | `KRAP_QGL_CORNERS [APPLY=1] [RESET=1]` | fit the QGL gantry corners from logged runs; apply them, or clear the data |

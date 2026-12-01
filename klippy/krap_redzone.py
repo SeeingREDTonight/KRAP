@@ -5,6 +5,8 @@
 # side, so a front-left tower can be just "x_max: 19 / y_max: 27".
 # The box is open: its faces are the last allowed positions, so the nozzle
 # may sit on or slide along a face but not cross into the box.
+# enforce: printing makes a zone apply only while a print is actively
+# running (not standby or paused), e.g. for a nozzle wiper.
 #
 # Copyright (C) 2026 SeeingREDTonight (Red)
 #
@@ -15,8 +17,10 @@ from . import krap
 class RedZone(krap.Box):
     def __init__(self, config):
         name, lo, hi = krap.parse_zone(config)
+        enforce = config.getchoice(
+            "enforce", {"always": "always", "printing": "printing"}, "always")
         krap.Box.__init__(self, name, lo, hi,
-                          config.getboolean("enabled", True))
+                          config.getboolean("enabled", True), enforce)
         core = config.get_printer().load_object(config, "krap")
         core.add_zone(self, config)
 
