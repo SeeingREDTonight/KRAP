@@ -70,8 +70,15 @@ import json, os, sys
 path, entry_file, action = sys.argv[1:4]
 entries = []
 if os.path.exists(path):
-    with open(path) as f:
-        entries = json.load(f)
+    try:
+        with open(path) as f:
+            entries = json.load(f)
+        if not isinstance(entries, list):
+            raise ValueError("not a list")
+    except ValueError as e:
+        print("  .theme/navi.json can't be read (%s): left alone, add the"
+              " KRAP link to Mainsail yourself" % e)
+        sys.exit(1)
 entries = [e for e in entries if e.get("href") != "/server/krap"]
 if action == "add":
     with open(entry_file) as f:
@@ -101,7 +108,7 @@ if [ "$MODE" = uninstall ]; then
     done
     rm -f "$MDEST/krap_ui.py"
     exclude_del "$MOONRAKER_DIR" "moonraker/components/krap_ui.py"
-    [ -f "$CONFIG_DIR/.theme/navi.json" ] && navi remove
+    if [ -f "$CONFIG_DIR/.theme/navi.json" ]; then navi remove || true; fi
     grn "Links removed."
     info "Your config is untouched. Remove these yourself:"
     info "  [include krap/krap.cfg] in printer.cfg (and any 'krap' placeholders)"
@@ -162,6 +169,11 @@ fi
 if [ -f "$PCFG" ]; then
     if grep -qE '^\[include (krap/)?krap\.cfg\]' "$PCFG"; then
         info "printer.cfg already includes KRAP"
+        # placeholders only work when KRAP is read before everything else
+        first="$(grep -vE '^[[:space:]]*([#;].*)?$' "$PCFG" | head -n 1)"
+        if ! [[ "$first" =~ ^\[include\ (krap/)?krap\.cfg\] ]]; then
+            red "  but not as the first line: move [include krap/krap.cfg] to the very top of printer.cfg"
+        fi
     elif ask "Add [include krap/krap.cfg] as the first line of printer.cfg?"; then
         cp "$PCFG" "$PCFG.before-krap"
         { echo "[include krap/krap.cfg]"; cat "$PCFG.before-krap"; } > "$PCFG"

@@ -634,13 +634,15 @@ class KrapPurge:
             raise ValueError("KRAP: %s needs two numbers" % name)
         return tuple(v)
 
-    def _xy(self, txt, name):
+    def _xy(self, txt, name, runtime=False):
         try:
             v = [float(a) for a in txt.split(",")]
         except ValueError:
             v = []
         if len(v) != 2:
-            raise self.config.error("KRAP: %s needs 'auto' or X,Y" % name)
+            # in a command a config error would shut Klipper down
+            err = self.printer.command_error if runtime else self.config.error
+            raise err("KRAP: %s needs 'auto' or X,Y" % name)
         return tuple(v)
 
     def _ready(self):
@@ -737,7 +739,8 @@ class KrapPurge:
                 "KRAP: DIRECTION must be auto, +x, -x, +y or -y")
         loc = g("LOCATION", None)
         location = self.location if loc is None else (
-            None if loc.lower() == "auto" else self._xy(loc, "LOCATION"))
+            None if loc.lower() == "auto" else self._xy(loc, "LOCATION",
+                                                         runtime=True))
         box = self.print_box()
         size = (max(box.x1 - box.x0, box.y1 - box.y0) if box else None)
         ptime = g("PRINT_TIME", None)

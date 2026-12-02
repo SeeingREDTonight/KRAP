@@ -142,6 +142,17 @@ def find_hit(zones, start, end, naxes=3):
 
 
 # ---- planner geometry ----------------------------------------------------
+# what a mesh scan prints as it goes (Beacon, bed_mesh, rapid scans): the
+# scan tests keep these out of the console
+SCAN_CHATTER = re.compile(
+    r"Sampled \d+ total points|Samples binned in|Encountered \d+ invalid"
+    r"|Mesh calibration complete|Mesh Bed Leveling Complete"
+    r"|Bed Mesh state has been saved|for the current session"
+    r"|SAVE_CONFIG command will|update the printer config"
+    r"|Generating new points|probe at .* is z=|^\s*Probe (made|samples)"
+    r"|^\s*(x|y)?\s*-?\d+(\.\d+)?(\s+-?\d+(\.\d+)?)*\s*$", re.I)
+
+
 class Rect:
     def __init__(self, x0, y0, x1, y1):
         self.x0, self.y0, self.x1, self.y1 = x0, y0, x1, y1
@@ -246,13 +257,13 @@ class Machine:
         self.direction = (d or "x").lower().strip()
         if self.direction not in ("x", "y"):
             raise config.error("KRAP: mesh_direction must be x or y")
-        os = krap_cfg.getfloat("mesh_overscan", None, minval=0.)
-        if os is not None:
-            self.overscan, self.scan_src = os, "[krap] mesh_overscan"
+        ovs = krap_cfg.getfloat("mesh_overscan", None, minval=0.)
+        if ovs is not None:
+            self.overscan, self.scan_src = ovs, "[krap] mesh_overscan"
         elif beacon is not None:
-            os = beacon.getfloat("mesh_overscan", -1., note_valid=False)
-            if os >= 0.:
-                self.overscan, self.scan_src = os, "[beacon] mesh_overscan"
+            ovs = beacon.getfloat("mesh_overscan", -1., note_valid=False)
+            if ovs >= 0.:
+                self.overscan, self.scan_src = ovs, "[beacon] mesh_overscan"
             else:
                 # Beacon picks its own overscan when negative; assume a
                 # generous value rather than copy its formula.
@@ -313,7 +324,16 @@ class Planner:
         # the middle of travel (so it doesn't drift sideways)
         t = self.m.travel
         mid = ((t.x0 + t.x1) / 2., (t.y0 + t.y1) / 2.)
-        for k in range(1, 800):
+        # a ring closer than the faces of a zone the target sits in lies
+        # wholly inside that zone: start past those rings (same answer,
+        # far fewer checks)
+        skip = 0.
+        for z in zones:
+            if z.enabled and z.contains(target, 2):
+                skip = max(skip, min(target[0] - z.lo[0], z.hi[0] - target[0],
+                                     target[1] - z.lo[1], z.hi[1] - target[1]))
+        first = max(1, int(math.ceil(skip / 0.5 - 1e-9)))
+        for k in range(first, 800):
             r = 0.5 * k
             found = []
             for j in range(180):
@@ -344,9 +364,9 @@ class Planner:
         is the rectangle shifted by -offset and stretched by the overscan
         along the scan direction. Zones are treated as full height.
         """
-        (xo, yo), os = self.m.offset, self.m.overscan
-        ox = os if self.m.direction == "x" else 0.
-        oy = os if self.m.direction == "y" else 0.
+        (xo, yo), ovs = self.m.offset, self.m.overscan
+        ox = ovs if self.m.direction == "x" else 0.
+        oy = ovs if self.m.direction == "y" else 0.
         p = EDGE_PAD
         return [Rect(z.lo[0] + xo - ox - p, z.lo[1] + yo - oy - p,
                      z.hi[0] + xo + ox + p, z.hi[1] + yo + oy + p)
@@ -977,6 +997,7 @@ def to_bed_shape(poly, thickness=1.0):
 def to_step(boxes, title="KRAP red zones"):
     """STEP AP214 file, one named solid per zone (a manifold B-rep box)."""
     import time
+    title = title.replace("'", "''")      # STEP strings double apostrophes
     lines = []
     n = [0]
 
@@ -1141,6 +1162,9 @@ class KRAP:
         self.last_mesh = None
         self.speed_test = None      # last scan speed test, this session
         self.scan_tests = {}        # last mesh experiments, this session
+        # bumped whenever the bigger status parts (mesh masks, test results)
+        # change: the KRAP page only downloads those when it moves on
+        self.data_rev = 0
         self.applied = {}
         self._apply_placeholders(config)
         self.mesh_cfg = self._read_mesh_config(config)
@@ -1154,9 +1178,57 @@ class KRAP:
                      "KRAP_QGL_LOG", "KRAP_EXPORT", "KRAP_CENTER",
                      "KRAP_SCAN_SPEED_TEST", "KRAP_SCAN_TEST",
                      "KRAP_MESH_DENSITY"):
+            fn = getattr(self, "cmd_" + name)
+            if name in self.REPORT_COMMANDS:
+                fn = self._no_shutdown(fn)
             self.gcode.register_command(
-                name, getattr(self, "cmd_" + name),
-                desc=getattr(self, "cmd_" + name + "_help"))
+                name, fn, desc=getattr(self, "cmd_" + name + "_help"))
+
+    # tests and reports: a bug in KRAP's own number crunching shows as an
+    # error instead of shutting Klipper down (moves keep Klipper's default)
+    REPORT_COMMANDS = ("KRAP_CALC", "KRAP_QGL_CORNERS", "KRAP_QGL_LOG",
+                       "KRAP_EXPORT", "KRAP_SCAN_SPEED_TEST",
+                       "KRAP_SCAN_TEST", "KRAP_MESH_DENSITY")
+
+    def _no_shutdown(self, fn):
+        def run(gcmd):
+            try:
+                return fn(gcmd)
+            except self.printer.command_error:
+                raise
+            except Exception as e:
+                logging.exception("KRAP: %s failed", gcmd.get_command())
+                raise gcmd.error("KRAP: %s failed (%s: %s), see klippy.log"
+                                 % (gcmd.get_command(), type(e).__name__, e))
+        return run
+
+    @staticmethod
+    def _num_list(gcmd, name, default=None, conv=float, above=None,
+                  minval=None, count=None):
+        """A comma-separated list of numbers, checked: a typo is an error
+        message, not a Klipper shutdown."""
+        raw = gcmd.get(name, None)
+        if raw is None or not raw.strip():
+            return default
+        kind = "whole numbers" if conv is int else "numbers"
+        try:
+            vals = [conv(v.strip()) for v in raw.split(",")]
+        except ValueError:
+            raise gcmd.error("KRAP: %s must be %s separated by commas"
+                             " (got '%s')" % (name, kind, raw))
+        if count is not None and len(vals) not in count:
+            raise gcmd.error("KRAP: %s needs %s value%s (got '%s')" % (
+                name, " or ".join(str(c) for c in count),
+                "" if count == (1,) else "s", raw))
+        for v in vals:
+            if (above is not None and not v > above) or \
+                    (minval is not None and v < minval):
+                raise gcmd.error("KRAP: %s values must be %s %s (got '%s')"
+                                 % (name, "above" if above is not None
+                                    else "at least",
+                                    above if above is not None else minval,
+                                    raw))
+        return vals
 
     # ---- config-time plan and placeholders -------------------------------
     def _config_zones(self, config):
@@ -1343,15 +1415,19 @@ class KRAP:
             pm = zm.get_probed_matrix()
             filled = [[i, j] for j, row in enumerate(measured)
                       for i, ok in enumerate(row) if not ok]
-            self.mesh_masks[profile] = {
+            # a new dict, not an edit: Klipper only sends status changes to
+            # subscribers when the value is a different object
+            masks = dict(self.mesh_masks)
+            masks[profile] = {
                 "nx": len(pm[0]), "ny": len(pm),
                 "sum": round(sum(v for r in pm for v in r), 5),
                 "filled": filled, "time": time.strftime("%Y-%m-%d %H:%M")}
             # keep the newest few profiles
-            for old in sorted(self.mesh_masks,
-                              key=lambda n: self.mesh_masks[n].get("time", "")
+            for old in sorted(masks, key=lambda n: masks[n].get("time", "")
                               )[:-20]:
-                del self.mesh_masks[old]
+                del masks[old]
+            self.mesh_masks = masks
+            self.data_rev += 1
             if self.mesh_file:
                 tmp = self.mesh_file + ".tmp"
                 with open(tmp, "w") as f:
@@ -1433,8 +1509,10 @@ class KRAP:
     def _qgl_start_run(self):
         import time
         gc = getattr(self.qgl, "gantry_corners", None)
+        # RETRY_TOLERANCE= is only read once QGL starts: this is the
+        # configured value, replaced by the one in use at the end of the run
         tol = getattr(getattr(self.qgl, "retry_helper", None),
-                      "tolerance", None)
+                      "default_retry_tolerance", None)
         self._qgl_cur = {
             "run": self._qgl_run,
             "time": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -1457,6 +1535,10 @@ class KRAP:
         if not run or not run["passes"]:
             return
         run["result"] = result
+        used = getattr(getattr(self.qgl, "retry_helper", None),
+                       "retry_tolerance", None)
+        if isinstance(used, (int, float)):
+            run["tolerance"] = used
         runs = self.qgl_data.setdefault("runs", [])
         runs.append(run)
         del runs[:-100]
@@ -1649,16 +1731,14 @@ class KRAP:
             reach = self.planner.probe_reach()
             mesh, _ = self.planner.plan_mesh(zones)
             qgl = self.planner.plan_qgl(zones)
+            home, res = self.planner.centres(self._all_zones())
             self.plan = {
                 "error": None,
                 "travel": m.travel.as_list(),
-                "home_xy": (lambda c: [round(c[0][0], 2), round(c[0][1], 2)]
-                            if c[0] else None)(self.planner.centres(
-                                self._all_zones())),
-                "resonance_xy": (lambda c: [round(c[1][0], 2),
-                                            round(c[1][1], 2)]
-                                 if c[1] else None)(self.planner.centres(
-                                     self._all_zones())),
+                "home_xy": [round(home[0], 2), round(home[1], 2)]
+                if home else None,
+                "resonance_xy": [round(res[0], 2), round(res[1], 2)]
+                if res else None,
                 "orca_volumes": orca_volumes(
                     export_boxes([z for z in zones if z.enabled], m.travel,
                                  m.z_travel), m.z_travel),
@@ -1745,6 +1825,7 @@ class KRAP:
             "printing_guard": self._printing_guard(),
             "speed_test": self.speed_test,
             "scan_tests": self.scan_tests,
+            "data_rev": self.data_rev,
             "files_folder": self.files_folder(),
         }
         st.update(self.plan)
@@ -1924,11 +2005,9 @@ class KRAP:
             "KRAP: no clear route to the next mesh area")
 
     def _mesh_counts(self, gcmd):
-        raw = gcmd.get("PROBE_COUNT", None)
-        if raw is not None:
-            v = [int(x) for x in raw.split(",")]
-            return (v[0], v[-1])
-        return None
+        v = self._num_list(gcmd, "PROBE_COUNT", conv=int, minval=3,
+                           count=(1, 2))
+        return None if v is None else (v[0], v[-1])
 
     def _plan_multi(self, zones, counts=None):
         """(grid, scans, covered) for a full mesh, or None."""
@@ -2000,7 +2079,7 @@ class KRAP:
         if len(rows) < 3:
             return None
         xo, yo = self.machine.offset
-        os = self.machine.overscan
+        ovs = self.machine.overscan
         zl = [z for z in zones if z.enabled]
 
         def clear_route(pts):
@@ -2032,7 +2111,7 @@ class KRAP:
             out = []
             for n, (j, i0, i1) in enumerate(seq):
                 y = grid.ys[j] - yo
-                a, b = grid.xs[i0] - xo - os, grid.xs[i1] - xo + os
+                a, b = grid.xs[i0] - xo - ovs, grid.xs[i1] - xo + ovs
                 ltr = first_ltr if n % 2 == 0 else not first_ltr
                 out.append(((a, y), (b, y)) if ltr else ((b, y), (a, y)))
             return out
@@ -2416,18 +2495,48 @@ class KRAP:
                 if not state["used"]:
                     return orig_fin(offsets, results)
                 xo, yo = offsets[:2]
-                got = {(round(r[0] + xo, 2), round(r[1] + yo, 2)): r
-                       for r in results}
-                zs = sorted(r[2] for r in results)
+                # each result to the nearest planned point (within 0.05 mm);
+                # every point on the path must have its reading
+                cell = {}
+                for r in results:
+                    key = (int(round((r[0] + xo) * 10)),
+                           int(round((r[1] + yo) * 10)))
+                    cell.setdefault(key, []).append(r)
+
+                def find(x, y):
+                    kx, ky = int(round(x * 10)), int(round(y * 10))
+                    best = None
+                    for ix in (kx - 1, kx, kx + 1):
+                        for iy in (ky - 1, ky, ky + 1):
+                            for r in cell.get((ix, iy), ()):
+                                d = math.hypot(r[0] + xo - x, r[1] + yo - y)
+                                if d <= 0.05 and (best is None or
+                                                  d < best[0]):
+                                    best = (d, r)
+                    return None if best is None else best[1]
+                reached = state["plan"]["reached"]
+                got, missing = {}, 0
+                for i, (x, y) in enumerate(state["points"]):
+                    r = find(x, y)
+                    if r is not None:
+                        got[i] = r
+                    elif i in reached:
+                        missing += 1
+                if missing or not got:
+                    raise self.printer.command_error(
+                        "KRAP: rapid scan returned no reading for %d of the"
+                        " %d points on its path: mesh not made"
+                        % (missing or len(reached), len(reached)))
+                zs = sorted(r[2] for r in got.values())
                 med = zs[len(zs) // 2]
                 full = []
-                for (x, y) in state["points"]:
-                    r = got.get((round(x, 2), round(y, 2)))
+                for i, (x, y) in enumerate(state["points"]):
+                    r = got.get(i)
+                    # unreachable points: a placeholder, slope-filled later
                     full.append(list(r) if r is not None
                                 else [x - xo, y - yo, med])
                 if state["zref"] is not None:
-                    zx, zy = state["zref"]
-                    r = got.get((round(zx, 2), round(zy, 2)))
+                    r = find(*state["zref"])
                     if r is None:
                         raise self.printer.command_error(
                             "KRAP: zero reference was not probed")
@@ -2952,17 +3061,25 @@ class KRAP:
             mid = [v for r in flat for v in r[2:nx - 2]]
         q = lambda vs: math.sqrt(sum(v * v for v in vs) / len(vs)) \
             if vs else 0.
-        rows = [sum(r) / nx for r in flat]
+        # row alternation and lag work along the scan rows: with rows
+        # along Y, turn the grids so each scan row is a list
+        if along_y:
+            fr = [list(c) for c in zip(*flat)]
+            rr = [list(c) for c in zip(*ref)]
+            step = dy
+        else:
+            fr, rr, step = flat, ref, dx
+        rows = [sum(r) / len(r) for r in fr]
         ev = [v for k, v in enumerate(rows) if k % 2 == 0]
         od = [v for k, v in enumerate(rows) if k % 2 == 1]
         alt = (sum(ev) / len(ev) - sum(od) / len(od)) if ev and od else 0.
-        # lag: flat ~= lag * sign(row) * dref/dx
+        # lag: flat ~= lag * sign(row) * dref/d(scan direction)
         num = den = 0.
-        for j in range(ny):
+        for j in range(len(fr)):
             sgn = 1. if j % 2 == 0 else -1.
-            for i in range(1, nx - 1):
-                g = (ref[j][i + 1] - ref[j][i - 1]) / (2. * dx)
-                num += flat[j][i] * sgn * g
+            for i in range(1, len(fr[j]) - 1):
+                g = (rr[j][i + 1] - rr[j][i - 1]) / (2. * step)
+                num += fr[j][i] * sgn * g
                 den += g * g
         lag = num / den if den > 1e-12 else None
         return {"rms": rms, "worst": worst, "offset": off,
@@ -3078,8 +3195,13 @@ class KRAP:
         orig_respond = self.gcode.respond_info
 
         def respond(msg, log=True):
+            # the scan's own chatter goes to the log entry only; anything
+            # else that turns up meanwhile (a macro, a warning) still shows
             entry["messages"].append(msg)
             logging.info("KRAP scan test: %s", msg)
+            lines = [ln for ln in str(msg).splitlines() if ln.strip()]
+            if not all(SCAN_CHATTER.search(ln) for ln in lines):
+                orig_respond(msg, log)
         t0 = self.reactor.monotonic()
         self._probing += 1
         self.gcode.respond_info = respond
@@ -3134,9 +3256,9 @@ class KRAP:
         max_dev = gcmd.get_float("MAX_DEVIATION", 0.025, above=0.)
         # to put the error in scale: as a share of a typical layer
         layer = gcmd.get_float("LAYER_HEIGHT", 0.2, above=0.)
-        raw = gcmd.get("SPEEDS", None)
-        if raw:
-            speeds = sorted(float(v) for v in raw.split(","))
+        speeds = self._num_list(gcmd, "SPEEDS", above=0.)
+        if speeds:
+            speeds = sorted(speeds)
         else:
             speeds = [v for v in (50, 75, 100, 150, 200, 250, 300, 400, 500,
                                   600, 800, 1000, 1200) if v <= vmax]
@@ -3246,6 +3368,7 @@ class KRAP:
             "max_accel": accel, "recommended": best[0] if best else None,
             "scans": log_scans})
         # summary for the KRAP page chart (until the next restart)
+        self.data_rev += 1
         self.speed_test = {
             "time": time.strftime("%Y-%m-%d %H:%M:%S"), "backend": backend,
             "layer_height": layer,
@@ -3534,9 +3657,9 @@ class KRAP:
                              " %.0f mm/s (probe noise %.4f mm)"
                              % (speed, ref_speed, noise))
             elif test == "overlap":
+                runs_list = sorted(set(self._num_list(
+                    gcmd, "RUNS", [1, 2, 3], conv=int, minval=1)))
                 ref, noise = refs()
-                raw = gcmd.get("RUNS", "1,2,3")
-                runs_list = sorted({max(1, int(v)) for v in raw.split(",")})
                 for n in runs_list:
                     v = min(speed * n, vmax)
                     if backend == "beacon":
@@ -3574,7 +3697,7 @@ class KRAP:
                                  " each point")
             else:
                 hspeed = min(gcmd.get_float("SPEED", 50., above=0.), vmax)
-                raw = gcmd.get("HEIGHTS", None)
+                raw = self._num_list(gcmd, "HEIGHTS", above=0.)
                 if helper is not None:
                     beacon = helper.beacon
                     now = float(beacon.trigger_distance)
@@ -3584,7 +3707,7 @@ class KRAP:
                 else:
                     beacon, now, lo, hi = None, None, None, None
                 if raw:
-                    heights = [float(v) for v in raw.split(",")]
+                    heights = list(raw)
                 elif now is not None:
                     heights = [now - 0.5, now + 1.0]
                 else:
@@ -3678,6 +3801,8 @@ class KRAP:
              "probe_count": list(count), "layer_height": layer,
              "results": rows_out, "notes": notes, "scans": log_scans},
             rows_out, cols_csv)
+        self.data_rev += 1
+        self.scan_tests = dict(self.scan_tests)
         self.scan_tests[test] = {
             "time": time.strftime("%Y-%m-%d %H:%M:%S"), "backend": backend,
             "layer_height": layer, "rows": rows_out, "notes": notes}
@@ -3745,11 +3870,11 @@ class KRAP:
                                         2) for z in zones)}
         tol = gcmd.get_float("TOLERANCE", 0.010, above=0.)
         layer = gcmd.get_float("LAYER_HEIGHT", 0.2, above=0.)
-        raw = gcmd.get("SPACINGS", "5,7.5,10,12.5,15,20,25,30,40,50")
-        spacings = sorted(float(v) for v in raw.split(","))
+        spacings = sorted(self._num_list(
+            gcmd, "SPACINGS", [5, 7.5, 10, 12.5, 15, 20, 25, 30, 40, 50],
+            above=0.))
         along_y = self.machine.direction == "y"
         speed = gcmd.get_float("SPEED", self._mesh_speed(bm), above=0.)
-        span_rows = (x1 - x0) if along_y else (y1 - y0)  # rows stack this way
         row_len = (y1 - y0) if along_y else (x1 - x0)
 
         def counts(sx, sy):
@@ -3859,6 +3984,8 @@ class KRAP:
         if files:
             lines.append("  details: %s in %s" % (" and ".join(files),
                                                  self._where()))
+        self.data_rev += 1
+        self.scan_tests = dict(self.scan_tests)
         self.scan_tests["density"] = {
             "time": time.strftime("%Y-%m-%d %H:%M:%S"), "profile": name,
             "layer_height": layer, "tolerance": tol, "rows": rows_out,

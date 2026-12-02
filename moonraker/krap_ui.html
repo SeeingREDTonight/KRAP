@@ -201,14 +201,49 @@ const rectTxt = r => r ? `X ${f(r[0])}–${f(r[2])} · Y ${f(r[1])}–${f(r[3])}
 const esc = s => String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;"}[c]));
 
 // ---------- Moonraker ----------
-async function query() {
-  const url = "/printer/objects/query?krap&toolhead=position,homed_axes,axis_minimum,axis_maximum&exclude_object=objects,current_object&bed_mesh=profile_name,mesh_min,mesh_max,probed_matrix&krap_purge";
-  const res = await fetch(url, {cache: "no-store"});
+// The bigger parts (mesh grid, test results, mesh masks) are only
+// downloaded when they change: KRAP's data_rev moves when its results do,
+// and the mesh grid is fetched when the mesh's name or area changes (and
+// every MESH_REFRESH_MS, for a re-scan under the same name).
+const HEAVY = ["mesh_masks", "speed_test", "scan_tests"];
+const MESH_REFRESH_MS = 10000;
+let LIGHT = null, heavy = null, heavyRev = null, meshCache = null, meshAt = 0;
+async function fetchStatus(q) {
+  const res = await fetch("/printer/objects/query?" + q, {cache: "no-store"});
   if (res.status === 401 || res.status === 403)
     throw new Error("Moonraker refused the request (" + res.status + "). Add this computer to trusted_clients in moonraker.conf.");
   if (!res.ok) throw new Error("Moonraker returned " + res.status);
-  const st = (await res.json()).result.status;
-  if (!st.krap) throw new Error("KRAP isn't loaded in Klipper. Add [include krap/krap.cfg] and restart.");
+  return (await res.json()).result.status;
+}
+async function query() {
+  const base = "toolhead=position,homed_axes,axis_minimum,axis_maximum&exclude_object=objects,current_object&krap_purge";
+  const meshKeys = "bed_mesh=profile_name,mesh_min,mesh_max";
+  const wantGrid = !meshCache || Date.now() - meshAt > MESH_REFRESH_MS;
+  let st;
+  try {
+    st = await fetchStatus((LIGHT ? "krap=" + LIGHT.join(",") : "krap") + "&" + base + "&" + meshKeys + (wantGrid ? ",probed_matrix" : ""));
+  } catch (e) { LIGHT = heavy = meshCache = null; throw e; }
+  if (!st.krap) { LIGHT = heavy = null; throw new Error("KRAP isn't loaded in Klipper. Add [include krap/krap.cfg] and restart."); }
+  if (!LIGHT) {
+    // first answer has everything: note the small keys for the next polls
+    LIGHT = Object.keys(st.krap).filter(k => !HEAVY.includes(k));
+    if (!LIGHT.includes("data_rev")) LIGHT = null;   // older KRAP: always fetch it all
+    heavy = {}; HEAVY.forEach(k => heavy[k] = st.krap[k]); heavyRev = st.krap.data_rev;
+  } else if (st.krap.data_rev !== heavyRev) {
+    const h = (await fetchStatus("krap=" + HEAVY.join(","))).krap || {};
+    heavy = {}; HEAVY.forEach(k => heavy[k] = h[k]); heavyRev = st.krap.data_rev;
+  }
+  if (heavy) Object.assign(st.krap, heavy);
+  // the mesh grid: new name or area means a new mesh, fetch it now
+  let bm = st.bed_mesh || {};
+  const sigOf = b => JSON.stringify([b.profile_name, b.mesh_min, b.mesh_max]);
+  if (bm.probed_matrix === undefined) {
+    if (meshCache && sigOf(bm) === meshCache.sig) bm.probed_matrix = meshCache.grid;
+    else { bm = st.bed_mesh = (await fetchStatus(meshKeys + ",probed_matrix")).bed_mesh || {}; meshCache = null; }
+  }
+  if (!meshCache || sigOf(bm) !== meshCache.sig || wantGrid) {
+    meshCache = {sig: sigOf(bm), grid: bm.probed_matrix}; meshAt = Date.now();
+  }
   return st;
 }
 async function gcode(script) {
@@ -936,8 +971,16 @@ $("map").addEventListener("pointerleave", () => $("readout").textContent = "Hove
 
 window.addEventListener("resize", () => { render(); renderHeightmap(); spKey = ""; renderSpeed(); });
 renderLayers();
-tick();
-setInterval(tick, POLL_MS);
+// one request at a time, and none while the tab is hidden
+let polling = false;
+async function poll() {
+  if (polling) return;
+  polling = true;
+  try { if (!document.hidden) await tick(); }
+  finally { polling = false; }
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
+(function loop() { poll().finally(() => setTimeout(loop, POLL_MS)); })();
 })();
 </script>
 </body>

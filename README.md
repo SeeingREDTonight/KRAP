@@ -403,6 +403,8 @@ Whichever mode is used, the result is a normal Klipper mesh profile that Mainsai
 
 Beacon users keep Beacon's features: multiple passes (`mesh_runs`), averaging, zero reference and so on. KRAP only changes where the probe goes.
 
+Adaptive meshes made by Klipper or Beacon aren't saved as a profile. When KRAP has to work out the adaptive area itself (probes that can't do it safely on their own), the mesh is kept as `krap_adaptive` so it doesn't replace `default`. `SAVE_CONFIG` then saves it too; remove it with `BED_MESH_PROFILE REMOVE=krap_adaptive` if you don't want it.
+
 ### Finding your fastest accurate scan speed
 
 `KRAP_SCAN_SPEED_TEST` works out how fast your scanning probe (Beacon, or a `rapid_scan` probe) can scan before the mesh gets less accurate:
