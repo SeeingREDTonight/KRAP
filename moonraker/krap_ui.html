@@ -708,42 +708,105 @@ function renderSpeed() {
   $("spLegend").innerHTML = SP_SERIES.map(s => `<span><i style="background:${s.color}"></i>${s.label}</span>`).join("") +
     `<span><i style="background:#5fe3a1;opacity:.6"></i>pass limits · recommended</span>`;
 }
-// ---- mesh experiments: KRAP_SCAN_TEST and KRAP_MESH_DENSITY results
+// ---- mesh experiments: KRAP_SCAN_TEST, KRAP_MESH_DENSITY, KRAP_MESH_SHAPE
 let stKey = "";
+const nil = v => v === null || v === undefined;
+const um = v => nil(v) ? "—" : (v * 1000).toFixed(1);
+const pc = (v, L) => nil(v) ? "—" : (100 * v / L).toFixed(1) + "%";
+const deg = v => nil(v) ? "—" : Number(v).toFixed(1) + "°";
+const secs = v => nil(v) ? "—" : Math.round(v) + " s";
+// a small line chart: series [{pts: [[x, y]...], color}], dashed lines
+// [{y, label}], axis labels; x and y in display units
+function lineChart(series, opts) {
+  const W = $("stBody").clientWidth || 560, H = 170, L = 44, R = 10, Tp = 10, B = 30;
+  const all = series.flatMap(s => s.pts).concat((opts.lines || []).map(l => [null, l.y]));
+  const xsAll = all.map(p => p[0]).filter(v => v !== null), ysAll = all.map(p => p[1]);
+  if (!xsAll.length) return "";
+  let x0 = Math.min(...xsAll), x1 = Math.max(...xsAll), y0 = Math.min(0, ...ysAll), y1 = Math.max(...ysAll);
+  if (x1 === x0) x1 = x0 + 1; if (y1 === y0) y1 = y0 + 1;
+  y1 += (y1 - y0) * 0.08;
+  const X = v => L + (v - x0) * (W - L - R) / (x1 - x0), Y = v => Tp + (H - Tp - B) * (1 - (v - y0) / (y1 - y0));
+  const font = 'font-size="11" font-family="JetBrains Mono,monospace" fill="#8b8099"';
+  let g = "";
+  for (const t of [y0, (y0 + y1) / 2, y1])
+    g += `<line x1="${L}" x2="${W - R}" y1="${Y(t)}" y2="${Y(t)}" stroke="#2a1d42"/><text x="${L - 5}" y="${Y(t) + 4}" text-anchor="end" ${font}>${t.toFixed(Math.abs(y1 - y0) < 5 ? 1 : 0)}</text>`;
+  for (const t of [x0, (x0 + x1) / 2, x1])
+    g += `<text x="${X(t)}" y="${H - 12}" text-anchor="middle" ${font}>${t.toFixed(x1 - x0 < 5 ? 1 : 0)}</text>`;
+  g += `<text x="${(L + W - R) / 2}" y="${H - 1}" text-anchor="middle" ${font}>${esc(opts.x)}</text>` +
+       `<text x="11" y="${(Tp + H - B) / 2}" transform="rotate(-90 11 ${(Tp + H - B) / 2})" text-anchor="middle" ${font}>${esc(opts.y)}</text>`;
+  for (const l of opts.lines || [])
+    g += `<line x1="${L}" x2="${W - R}" y1="${Y(l.y)}" y2="${Y(l.y)}" stroke="#5fe3a1" stroke-dasharray="5 4" opacity=".7"/>` +
+         `<text x="${W - R - 4}" y="${Y(l.y) - 4}" fill="#5fe3a1" font-size="10.5" text-anchor="end">${esc(l.label)}</text>`;
+  for (const sr of series) {
+    if (!sr.pts.length) continue;
+    g += `<polyline fill="none" stroke="${sr.color}" stroke-width="1.8" points="${sr.pts.map(p => X(p[0]).toFixed(1) + "," + Y(p[1]).toFixed(1)).join(" ")}"/>`;
+    if (sr.dots) g += sr.pts.map(p => `<circle cx="${X(p[0])}" cy="${Y(p[1])}" r="3" fill="${sr.color}"/>`).join("");
+  }
+  return `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;display:block;background:var(--abyss);border-radius:8px;margin:4px 0 8px">${g}</svg>`;
+}
+// a results table: cols [[heading, row => cell text], ...]
+function table(rows, cols, cls) {
+  return `<table class="ttab"><tr>${cols.map(c => `<th>${c[0]}</th>`).join("")}</tr>` +
+    rows.map(r => `<tr class="${cls ? cls(r) : ""}">${cols.map(c => `<td>${c[1](r)}</td>`).join("")}</tr>`).join("") + "</table>";
+}
+const TESTS = {
+  direction: {title: "Direction: X vs Y passes"},
+  overlap: {title: "Overlap: more runs, same time"},
+  height: {title: "Scan height", cols: L => [["", r => esc(r.label)], ["avg µm", r => um(r.avg)], ["max µm", r => um(r.max)],
+    ["max of layer", r => pc(r.max, L)], ["features read", r => nil(r.gain) ? "—" : (r.gain >= 0 ? "+" : "") + (100 * r.gain).toFixed(1) + "%"],
+    ["max after", r => um(r.max_after_gain)]]},
+  accel: {title: "Scan acceleration", cols: L => [["", r => esc(r.label)], ["avg µm", r => um(r.avg)], ["max µm", r => um(r.max)],
+    ["row ends µm", r => um(r.ends)], ["middle µm", r => um(r.middle)], ["time", r => secs(r.seconds)]]},
+  warp: {title: "Bed and frame warping", cols: () => [["", r => esc(r.label)], ["bed", r => deg(r.bed)], ["coil", r => deg(r.coil)],
+    ["shape change µm", r => um(r.step_shape)], ["offset change µm", r => um(r.step_offset)], ["off by the end µm", r => um(r.vs_final)]],
+    chart: t => lineChart([{pts: t.rows.filter(r => !nil(r.vs_final)).map(r => [r.minutes, r.vs_final * 1000]), color: "#b46ef5", dots: true}],
+      {x: "minutes", y: "µm off by the end", lines: nil(t.tolerance) ? [] : [{y: t.tolerance * 1000, label: "tolerance"}]})},
+  probe: {title: "Probe drift as the coil warms", cols: L => [["coil", r => deg(r.coil)], ["minutes", r => nil(r.minutes) ? "—" : r.minutes.toFixed(1)],
+    ["reads", r => nil(r.hover_reading) ? "—" : r.hover_reading.toFixed(4)], ["true", r => nil(r.contact_z) ? "—" : (r.hover_reading - r.probe_error).toFixed(4)],
+    ["off by µm", r => um(r.probe_error)], ["of layer", r => pc(Math.abs(r.probe_error), L)],
+    ["taps within µm", r => um(r.tap_spread) + (r.tap_retries ? ` (${r.tap_retries} retr${r.tap_retries === 1 ? "y" : "ies"})` : "")]],
+    chart: t => lineChart([{pts: (t.curve || []).map(p => [p[1], p[2] * 1000]), color: "#4dd4ff"},
+                           {pts: t.rows.map(r => [r.coil, r.probe_error * 1000]), color: "#ff5fd2", dots: true}],
+      {x: "coil °C", y: "µm reading off"})},
+  density: {title: "Mesh density: how many points"},
+  shape: {title: "Mesh shape history"},
+};
+const BASIC = L => [["", r => esc(r.label)], ["avg µm", r => um(r.avg)], ["max µm", r => um(r.max)], ["max of layer", r => pc(r.max, L)], ["time", r => secs(r.seconds)]];
 function renderTests() {
   const T = S && S.scan_tests || {};
-  const names = ["direction", "overlap", "height", "density"].filter(n => T[n]);
+  const names = Object.keys(TESTS).filter(n => T[n]);
   $("stCard").style.display = names.length ? "" : "none";
-  const key = names.map(n => n + T[n].time).join("|");
+  const key = names.map(n => n + T[n].time).join("|") + "|" + ($("stBody").clientWidth || 0);
   if (key === stKey) return;
   stKey = key;
-  const um = v => v === null || v === undefined ? "—" : (v * 1000).toFixed(1);
-  const pc = (v, L) => v === null || v === undefined ? "—" : (100 * v / L).toFixed(1) + "%";
-  const title = {direction: "Direction: X vs Y passes", overlap: "Overlap: more runs, same time",
-                 height: "Scan height", density: "Mesh density: how many points"};
   let h = "";
   for (const n of names) {
-    const t = T[n], L = t.layer_height || 0.2;
-    h += `<div class="tsub">${title[n]} <span class="muted" style="text-transform:none">${esc(t.time)}${t.profile ? " · from " + esc(t.profile) : ""}</span></div>`;
+    const t = T[n], L = t.layer_height || 0.2, spec = TESTS[n];
+    h += `<div class="tsub">${spec.title} <span class="muted" style="text-transform:none">${esc(t.time)}${t.profile ? " · from " + esc(t.profile) : ""}</span></div>`;
     if (n === "density") {
       for (const sw of ["rows", "both"]) {
         const rows = t.rows.filter(r => r.sweep === sw);
         if (!rows.length) continue;
         const best = sw === "rows" ? t.best_rows : t.best_both;
         h += `<div class="muted">${sw === "rows" ? "Rows only (scanning probes: points along a row are free)" : "Both directions (point-by-point probes)"}</div>`;
-        h += `<table class="ttab"><tr><th>spacing</th><th>grid</th><th>${sw === "rows" ? "rows · ~time" : "points"}</th><th>99% within</th><th>of layer</th><th>max</th></tr>` +
-          rows.map(r => `<tr class="${best && r.spacing === best.spacing ? "best" : r.within ? "" : "over"}"><td>${r.spacing} mm</td><td>${r.x_count}×${r.y_count}</td>` +
-            `<td>${sw === "rows" ? r.rows + " · " + Math.round(r.scan_seconds) + " s" : r.points}</td><td>${um(r.p99)}</td><td>${pc(r.p99, L)}</td><td>${um(r.max)}</td></tr>`).join("") + "</table>";
+        h += table(rows, [["spacing", r => r.spacing + " mm"], ["grid", r => r.x_count + "×" + r.y_count],
+          [sw === "rows" ? "rows · ~time" : "points", r => sw === "rows" ? r.rows + " · " + Math.round(r.scan_seconds) + " s" : r.points],
+          ["99% within", r => um(r.p99)], ["of layer", r => pc(r.p99, L)], ["max", r => um(r.max)]],
+          r => best && r.spacing === best.spacing ? "best" : r.within ? "" : "over");
       }
       h += `<ul class="tnotes"><li>Green: the widest spacing where it and every finer one keep 99% of points within ${um(t.tolerance)} µm.</li>` +
            `<li>Measured against the dense mesh itself, so the probe's own noise is in every number. Times are rough.</li></ul>`;
       continue;
     }
-    const extra = n === "height";
-    h += `<table class="ttab"><tr><th></th><th>avg µm</th><th>max µm</th><th>max of layer</th>${extra ? "<th>features read</th><th>max after</th>" : "<th>time</th>"}</tr>` +
-      t.rows.map(r => `<tr><td>${esc(r.label)}</td><td>${um(r.avg)}</td><td>${um(r.max)}</td><td>${pc(r.max, L)}</td>` +
-        (extra ? `<td>${r.gain === undefined ? "—" : (r.gain >= 0 ? "+" : "") + (100 * r.gain).toFixed(1) + "%"}</td><td>${um(r.max_after_gain)}</td>`
-               : `<td>${r.seconds === null || r.seconds === undefined ? "—" : Math.round(r.seconds) + " s"}</td>`) + "</tr>").join("") + "</table>";
+    if (n === "shape") {
+      h += table(t.rows.slice(-10).reverse(), [["when", r => esc((r.time || "").slice(5, 16))], ["note", r => esc(r.note || "")],
+        ["tilt X/Y µm", r => um(r.tilt_x) + " / " + um(r.tilt_y)], ["bow X/Y µm", r => um(r.bow_x) + " / " + um(r.bow_y)],
+        ["twist µm", r => um(r.twist)], ["rest RMS µm", r => um(r.rest_rms)]]);
+      h += `<ul class="tnotes"><li>Bow: + edges higher than the middle. Twist: + front-left and back-right up. KRAP_MESH_SHAPE NOTE=... labels a run.</li></ul>`;
+      continue;
+    }
+    if (spec.chart) h += spec.chart(t);
+    h += table(t.rows, (spec.cols || BASIC)(L));
     if (t.notes && t.notes.length) h += `<ul class="tnotes">${t.notes.map(x => `<li>${esc(x)}</li>`).join("")}</ul>`;
   }
   $("stBody").innerHTML = h;
@@ -761,7 +824,6 @@ $("spChart").addEventListener("pointermove", ev => {
   const i = spIndex(ev); if (i < 0) return;
   const r = spGeo.sc[i], c = $("spCursor");
   if (c) { c.setAttribute("x1", spGeo.xs(i)); c.setAttribute("x2", spGeo.xs(i)); c.setAttribute("opacity", ".5"); }
-  const um = v => v === null || v === undefined ? "—" : (v * 1000).toFixed(1);
   $("spReadout").innerHTML = `${Math.round(r.speed)} mm/s · <span style="color:${r.pass ? "var(--green)" : "var(--red)"}">${r.pass ? "pass" : "FAIL"}</span>` +
     ` · avg ${um(r.avg)} · max ${um(r.max)} · row ends ${um(r.ends)} · middle ${um(r.middle)} µm` +
     (r.max != null ? ` · max = ${(100 * r.max / (spGeo.layer || 0.2)).toFixed(1)}% of a ${spGeo.layer || 0.2} mm layer` : "") +
@@ -968,7 +1030,7 @@ $("map").addEventListener("pointermove", ev => {
 });
 $("map").addEventListener("pointerleave", () => $("readout").textContent = "Hover the map for coordinates.");
 
-window.addEventListener("resize", () => { render(); renderHeightmap(); spKey = ""; renderSpeed(); });
+window.addEventListener("resize", () => { render(); renderHeightmap(); spKey = ""; renderSpeed(); renderTests(); });
 renderLayers();
 // one request at a time, and none while the tab is hidden
 let polling = null;                 // the update in flight, if any
