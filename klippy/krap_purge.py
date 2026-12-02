@@ -543,6 +543,19 @@ def file_print_time(path):
     return None
 
 
+_XY_WORD = re.compile(r"(?<=\s)([XY])(-?[\d.]+)")
+
+
+def _shift_xy(line, dx, dy):
+    """A G0/G1 line with its X and Y moved by -dx, -dy (machine to G-code
+    coordinates)."""
+    if not line.startswith(("G0 ", "G1 ")):
+        return line
+    return _XY_WORD.sub(lambda m: "%s%.3f" % (
+        m.group(1), float(m.group(2)) - (dx if m.group(1) == "X" else dy)),
+        line)
+
+
 def scale_position(value, rng):
     """Where value sits in rng, 0 (smallest) to 1 (biggest); 0.5 when it
     isn't known."""
@@ -973,12 +986,54 @@ class KrapPurge:
         raise self.printer.command_error(
             "KRAP: no clear route to the purge")
 
+    def _gcode_offset(self):
+        """How far G-code coordinates sit from the machine's (G-code offsets
+        and G92 shifts): (dx, dy, dz), or zeros."""
+        gm = self.printer.lookup_object("gcode_move", None)
+        try:
+            st = gm.get_status(self.core.reactor.monotonic())
+            pos, gpos = st["position"], st["gcode_position"]
+            return tuple(pos[i] - gpos[i] for i in range(3))
+        except Exception:
+            return (0., 0., 0.)
+
+    def _run_restoring(self, lines, name):
+        """Run planned moves in a saved G-code state. KRAP plans X/Y in
+        machine coordinates, so any X/Y G-code offset is taken out (a Z
+        offset stays: the purge is printed like the first layer); speed and
+        flow are at 100% (M220/M221), so the purge extrudes what was planned
+        at the planned rate; and the caller's state is put back afterwards,
+        even when a move is refused."""
+        dx, dy, _dz = self._gcode_offset()
+        if abs(dx) > 1e-9 or abs(dy) > 1e-9:
+            lines = [_shift_xy(ln, dx, dy) for ln in lines]
+        try:
+            self.gcode.run_script_from_command("\n".join(
+                ["SAVE_GCODE_STATE NAME=%s" % name, "M220 S100", "M221 S100"]
+                + lines + ["RESTORE_GCODE_STATE NAME=%s" % name]))
+        except Exception:
+            # the script stopped part way: its own restore never ran
+            try:
+                self.gcode.run_script_from_command(
+                    "RESTORE_GCODE_STATE NAME=%s" % name)
+            except Exception:
+                logging.exception("KRAP: could not restore the G-code state")
+            raise
+
     def _lift_and_go(self, xy, z_travel, z_end):
         th = self.printer.lookup_object("toolhead")
         vel = th.get_status(self.core.reactor.monotonic())["max_velocity"]
-        cur = th.get_position()
+        # in G-code Z (what the lines below use), not the machine's
+        gz = th.get_position()[2] - self._gcode_offset()[2]
+        gm = self.printer.lookup_object("gcode_move", None)
+        if gm is not None:
+            try:
+                gz = gm.get_status(self.core.reactor.monotonic())[
+                    "gcode_position"][2]
+            except Exception:
+                pass
         lines = ["G90"]
-        if cur[2] < z_travel:
+        if gz < z_travel:
             lines.append("G0 Z%.3f F600" % z_travel)
         for p in self._travel(xy, vel * 60):
             lines.append("G0 X%.3f Y%.3f F%.0f" % (p[0], p[1], vel * 60))
@@ -1024,11 +1079,9 @@ class KrapPurge:
         plan = self.plan(gcmd)
         self._remember(plan)
         start = plan["strokes"][0][0]
-        lines = ["SAVE_GCODE_STATE NAME=_KRAP_PARK"]
-        lines += self._lift_and_go(start[:2], self.park_height,
-                                   self.park_height)
-        lines.append("RESTORE_GCODE_STATE NAME=_KRAP_PARK")
-        self.gcode.run_script_from_command("\n".join(lines))
+        self._run_restoring(self._lift_and_go(start[:2], self.park_height,
+                                              self.park_height),
+                            "_KRAP_PARK")
         gcmd.respond_info("KRAP: parked at the purge start X%.1f Y%.1f Z%.1f"
                           % (start[0], start[1], self.park_height))
 
@@ -1050,8 +1103,7 @@ class KrapPurge:
             self._purge_blob(plan, first, travel)
             gcmd.respond_info(self._describe(plan))
             return
-        lines = ["SAVE_GCODE_STATE NAME=_KRAP_PURGE"]
-        lines += self._lift_and_go(first[:2], max(h * 2, 2.0),
+        lines = self._lift_and_go(first[:2], max(h * 2, 2.0),
                                    h + (first[2] if len(first) > 2 else 0.))
         lines += ["M83", "G92 E0"]
         if self.tip_distance > 0:
@@ -1087,8 +1139,8 @@ class KrapPurge:
             plan["wipe"][0], plan["wipe"][1], wz if plan["top"] else h,
             travel))
         lines.append("G0 Z%.3f F600" % max(h * 2, top + 2.))
-        lines += ["G92 E0", "RESTORE_GCODE_STATE NAME=_KRAP_PURGE"]
-        self.gcode.run_script_from_command("\n".join(lines))
+        lines.append("G92 E0")
+        self._run_restoring(lines, "_KRAP_PURGE")
         gcmd.respond_info(self._describe(plan))
 
     def _purge_blob(self, plan, at, travel):
@@ -1096,8 +1148,7 @@ class KrapPurge:
         flow_rate, then a quick straight lift to snap it off the nozzle."""
         dabs = plan["blob"]
         e_rate = self.flow_rate / self.fil_area          # mm of filament/s
-        lines = ["SAVE_GCODE_STATE NAME=_KRAP_PURGE"]
-        lines += self._lift_and_go(at[:2], 2.0, dabs[0][0])
+        lines = self._lift_and_go(at[:2], 2.0, dabs[0][0])
         lines += ["M83", "G92 E0"]
         if self.tip_distance > 0:
             lines.append("G1 E%.4f F%.0f" % (self.tip_distance, e_rate * 60))
@@ -1109,8 +1160,8 @@ class KrapPurge:
             lines.append("G10" if self.fw_retract else
                          "G1 E-%.3f F2100" % self.retract)
         lines.append("G0 Z%.3f F1200" % (plan["top"] + 2.))
-        lines += ["G92 E0", "RESTORE_GCODE_STATE NAME=_KRAP_PURGE"]
-        self.gcode.run_script_from_command("\n".join(lines))
+        lines.append("G92 E0")
+        self._run_restoring(lines, "_KRAP_PURGE")
 
     def get_status(self, eventtime=None):
         return {"purge": self.status_plan, "shape": self.shape}

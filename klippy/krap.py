@@ -1177,6 +1177,8 @@ class KRAP:
             "mesh_stale_action", {"warn": "warn", "error": "error",
                                   "rescan": "rescan"}, "warn")
         self.profile_cmd = "BED_MESH_PROFILE"   # the real one, once wrapped
+        # acceleration for mesh scans only (0: leave it as it is)
+        self.mesh_accel = config.getfloat("mesh_accel", 0., minval=0.)
         # off by default: nothing is recorded unless the owner opts in
         self.qgl_log = config.getboolean("qgl_log", False)
         self.resonance_z = config.getfloat("resonance_z", 20., minval=0.)
@@ -1210,6 +1212,7 @@ class KRAP:
                           if self.data_dir else None)
         self.mesh_masks = self._json_load(self.mesh_file, {})
         self.qgl = None
+        self._qgl_base = None           # QUAD_GANTRY_LEVEL as it was, once wrapped
         # run ids continue across restarts so runs stay distinguishable
         # (imported/seeded entries may carry text labels: skip those)
         self._qgl_run = max(
@@ -1404,6 +1407,7 @@ class KRAP:
                 "BED_MESH_PROFILE", "_KRAP_BED_MESH_PROFILE_BASE",
                 self.cmd_BED_MESH_PROFILE,
                 "BED_MESH_PROFILE, with KRAP's age check on LOAD")
+        self._wrap_qgl_approach()
         if self.qgl_log:
             self._wrap_qgl()
         if any(z.probing == "allow" for z in self.zones.values()):
@@ -1534,6 +1538,50 @@ class KRAP:
             write_file(self.qgl_file, json.dumps(self.qgl_data, indent=1))
         except (IOError, OSError):
             logging.exception("KRAP: could not save %s", self.qgl_file)
+
+    def _wrap_qgl_approach(self):
+        """KRAP checks the legs between the QGL points, but QGL flies
+        straight from wherever the toolhead is to its first point: get it
+        there along a zone-safe route first."""
+        qgl = self.printer.lookup_object("quad_gantry_level", None)
+        if qgl is None or self._qgl_base:
+            return
+        base = self._wrap_command(
+            "QUAD_GANTRY_LEVEL", "_KRAP_QGL_BASE", self.cmd_QUAD_GANTRY_LEVEL,
+            "Quad gantry level, reached around the KRAP red zones")
+        self._qgl_base = base if base != "QUAD_GANTRY_LEVEL" else None
+
+    def cmd_QUAD_GANTRY_LEVEL(self, gcmd):
+        if self.enabled and self.zones:
+            self._qgl_approach()
+        self._passthrough(gcmd, self._qgl_base)
+
+    def _qgl_approach(self):
+        qgl = self.printer.lookup_object("quad_gantry_level", None)
+        ph = getattr(qgl, "probe_helper", None)
+        pts = getattr(ph, "probe_points", None)
+        th = self.printer.lookup_object("toolhead")
+        homed = self.kin.get_status(self.reactor.monotonic()).get(
+            "homed_axes", "") if self.kin is not None else ""
+        if not pts or any(a not in homed for a in "xyz"):
+            return                  # QGL reports these itself
+        first = list(pts[0])
+        if getattr(ph, "use_offsets", False):
+            off = self.machine.offset
+            first = [first[0] - off[0], first[1] - off[1]]
+        z = getattr(ph, "horizontal_move_z", None)
+        if z is not None and th.get_position()[2] < z:
+            self._move_z(z)
+        zones = [zn for zn in self.zones.values() if zn.enabled]
+        try:
+            self._goto_safe((first[0], first[1]),
+                            min(getattr(th, "max_velocity", 200.) * 0.5, 300.),
+                            zones)
+        except self.printer.command_error:
+            raise self.printer.command_error(
+                "KRAP: no zone-safe way to the first QGL point %.1f,%.1f"
+                % (first[0], first[1]))
+        th.wait_moves()
 
     def _wrap_qgl(self):
         qgl = self.printer.lookup_object("quad_gantry_level", None)
@@ -1736,13 +1784,16 @@ class KRAP:
             logging.exception("KRAP: could not read print_stats")
             return True                     # fail safe: enforce
 
-    def _active_hit(self, start, end):
+    def _active_hit(self, start, end, accept=None):
         """(zone, None) for the zone a move would be blocked by now, or
-        (None, zone) when only a printing-only zone that is off is hit."""
+        (None, zone) when only a printing-only zone that is off is hit.
+        accept(zone): only zones it passes count."""
         guard = None
         idle_hit = None
         for z in self.zones.values():
             if not z.enabled or not z.blocks(start, end):
+                continue
+            if accept is not None and not accept(z):
                 continue
             if z.probing == "allow" and self._probing > 0:
                 continue
@@ -1779,24 +1830,32 @@ class KRAP:
         logging.info("KRAP: red zone check installed on %s with %d zone(s)",
                      type(kin).__name__, len(self.zones))
 
-    def _homed(self):
+    def _homed(self, zone=None):
+        """Zones count once the require_homed axes are homed, or (for
+        `zone`) once every axis that zone limits is: a zone limited only in
+        Z is enforced as soon as Z is homed."""
         try:
             st = self.kin.get_status(self.reactor.monotonic())
             homed = st.get("homed_axes", "")
         except Exception:
             logging.exception("KRAP: could not read homed axes")
             return True  # fail safe: enforce
-        return all(a in homed for a in self.require_homed)
+        if all(a in homed for a in self.require_homed):
+            return True
+        if zone is None:
+            return False
+        limited = [a for i, a in enumerate("xyz")
+                   if zone.cfg_lo[i] != -INF or zone.cfg_hi[i] != INF]
+        return bool(limited) and all(a in homed for a in limited)
 
     def _check_move(self, move):
         if not self.enabled or not self.zones:
             return
-        zone, _idle = self._active_hit(move.start_pos, move.end_pos)
+        # Positions are meaningless until the axes are homed; the homed
+        # check only runs for zones a move actually hits.
+        zone, _idle = self._active_hit(move.start_pos, move.end_pos,
+                                       accept=self._homed)
         if zone is None:
-            return
-        # Positions are meaningless until the axes are homed; only pay for
-        # the homed check when a move actually hits a zone.
-        if not self._homed():
             return
         raise move.move_error("KRAP: move enters red zone '%s'" % zone.name)
 
@@ -2743,19 +2802,28 @@ class KRAP:
             "KRAP: full mesh in %d scans covering %d of %d points"
             % (len(scans), npts, grid.nx * grid.ny))
         parts, temp, template = [], [], None
+        taken = set((bm.get_status(self.reactor.monotonic()).get("profiles")
+                     or {}) if hasattr(bm, "get_status") else ())
         try:
             for k, ix in enumerate(scans):
                 r = grid.rect_of(ix)
                 cnt = (ix[1] - ix[0] + 1, ix[3] - ix[2] + 1)
-                name = profile if k == 0 else "krap_part_%d" % k
+                name = profile
                 if k:
-                    temp.append(name)
+                    # a temporary profile: never one of the user's
+                    n = k
+                    while "krap_part_%d" % n in taken:
+                        n += 1
+                    name = "krap_part_%d" % n
+                    taken.add(name)
                 gcmd.respond_info(
                     "KRAP: scan %d/%d %s (%dx%d)"
                     % (k + 1, len(scans), r.fmt(), cnt[0], cnt[1]))
                 self._goto_safe(((r.x0 + r.x1) / 2. - xo,
                                  (r.y0 + r.y1) / 2. - yo), speed)
                 self._base_mesh(grid.mesh_args(r), cnt, name, extra)
+                if k:
+                    temp.append(name)       # saved now: ours to remove
                 zm = bm.get_mesh()
                 ok = zm is not None and all(
                     hasattr(zm, n) for n in ("get_probed_matrix",
@@ -2843,11 +2911,26 @@ class KRAP:
     def _run_mesh(self, gcmd):
         # zones set to "probing: allow" don't block the mesh's moves
         self._probing += 1
+        before = self._mesh_accel_on()
         try:
             self._run_mesh_inner(gcmd)
         finally:
             self._probing -= 1
+            if before is not None:
+                self._set_accel(before)
         self._note_mesh_made()
+
+    def _mesh_accel_on(self):
+        """Switch to mesh_accel for a mesh; returns the acceleration to put
+        back afterwards, or None when there's nothing to do."""
+        if not self.mesh_accel:
+            return None
+        th = self.printer.lookup_object("toolhead")
+        before = getattr(th, "max_accel", None)
+        if before is None or abs(before - self.mesh_accel) < 1e-6:
+            return None
+        self._set_accel(self.mesh_accel)
+        return before
 
     def _note_mesh_made(self):
         """Record when (and at what bed temperature) the mesh now loaded was
@@ -2881,31 +2964,34 @@ class KRAP:
     cmd_BED_MESH_PROFILE_help = "BED_MESH_PROFILE, checked by KRAP on LOAD"
 
     def cmd_BED_MESH_PROFILE(self, gcmd):
-        self._passthrough(gcmd, self.profile_cmd)
         name = gcmd.get("LOAD", None)
-        if name is None:
-            return
-        problem = self._stale_mesh(name)
+        # judged before loading: a mesh refused or remade is never active
+        problem = self._stale_mesh(name) if name is not None else None
         if problem is None:
-            return
+            return self._passthrough(gcmd, self.profile_cmd)
         msg = "KRAP: mesh '%s' %s" % (name, problem)
         if self.mesh_stale_action == "error":
-            raise gcmd.error(msg + " (mesh_stale_action: error)")
+            raise gcmd.error(msg + " (mesh_stale_action: error; not loaded)")
         if self.mesh_stale_action == "rescan":
             gcmd.respond_info(msg + ": making it again")
             self.gcode.run_script_from_command(
                 "BED_MESH_CALIBRATE PROFILE=%s" % name)
             return
+        self._passthrough(gcmd, self.profile_cmd)
         gcmd.respond_raw("!! " + msg)
 
     def _stale_mesh(self, name):
-        """Why the loaded mesh `name` may no longer fit (too old, made at
-        another bed temperature, or no record of it), or None."""
+        """Why the saved mesh `name` may no longer fit (too old, made at
+        another bed temperature, or no record of it), or None (also when
+        there's no such profile: bed_mesh says so itself)."""
         bm = self.printer.lookup_object("bed_mesh", None)
-        zm = bm.get_mesh() if bm is not None else None
-        if zm is None:
+        if bm is None:
             return None
-        rec = self._mask_for(name, zm.get_probed_matrix())
+        st = bm.get_status(self.reactor.monotonic())
+        pts = ((st.get("profiles") or {}).get(name) or {}).get("points")
+        if not pts:
+            return None
+        rec = self._mask_for(name, pts)
         if rec is None or "made" not in rec:
             return "has no record of when it was made (made before KRAP"\
                 " tracked it?)"
