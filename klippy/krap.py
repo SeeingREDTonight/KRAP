@@ -18,7 +18,11 @@
 # Works on mainline Klipper and Kalico: it uses the config wrapper,
 # printer.lookup_object(), object get_status(), the toolhead's kinematics
 # object and Move.move_error(), toolhead.drip_move() and the homing events,
-# and imports nothing from klippy itself.
+# gcode.register_command() to wrap G28 (or the command a G28 macro
+# renamed), the toolhead's get_position(), manual_move() and wait_moves(),
+# the kinematics rails' get_homing_info(), get_range() and get_name(), and
+# the attributes of [homing_override] (in_script, axes) and [gcode_macro]
+# (alias, rename_existing), and imports nothing from klippy itself.
 #
 # Copyright (C) 2026 SeeingREDTonight (Red)
 #
@@ -1522,7 +1526,7 @@ class KRAP:
         szh_hop = (szh.getfloat("z_hop", None, note_valid=False)
                    if szh is not None else None)
         self.homing_z_hop = config.getfloat(
-            "homing_z_hop", 10.0 if szh_hop is None else szh_hop)
+            "homing_z_hop", 10.0 if szh_hop is None else szh_hop, minval=0.)
         self.home_y_first = (szh.getboolean("home_y_before_x", False,
                                             note_valid=False)
                              if szh is not None else False)
@@ -2225,8 +2229,12 @@ class KRAP:
         return bool(limited) and all(a in homed for a in limited)
 
     def _check_move(self, move):
-        # a pass of an X/Y home: the backstop judged it at home_rails_begin
-        # (the kinematics' own check still runs after this one)
+        # a pass of an X/Y home starts from a forced position the toolhead
+        # isn't at: skipped. The backstop at home_rails_begin judges only
+        # the first pass, and only when the cross axis is known (every
+        # require_homed axis but the one homing); a later pass runs back
+        # along the retract, which is checked. (The kinematics' own check
+        # still runs after this one.)
         if self._exempt_depth > 0:
             return
         if not self.enabled or not self.zones:
@@ -2246,12 +2254,20 @@ class KRAP:
         check. With no zones nothing is wrapped and the handlers do
         nothing."""
         rails = getattr(kin, "rails", None)
-        if isinstance(rails, list) and len(rails) >= 2:
-            self._xy_rails = (rails[0], rails[1])
-            self._homing_supported = True
+        xy = None
+        if isinstance(rails, (list, tuple)) and len(rails) >= 2:
+            try:
+                if (rails[0].get_name() == "stepper_x"
+                        and rails[1].get_name() == "stepper_y"):
+                    xy = (rails[0], rails[1])
+            except Exception:
+                logging.exception("KRAP: could not read the kinematics' rails")
+        if xy is not None:
+            self._xy_rails, self._homing_supported = xy, True
         else:
-            logging.info("KRAP: homing checks off: kinematics without X/Y"
-                         " rails")
+            logging.info("KRAP: homing checks off: the kinematics' first two"
+                         " rails aren't stepper_x and stepper_y (%s)",
+                         type(kin).__name__)
         reg = self.printer.register_event_handler
         reg("homing:home_rails_begin", self._on_home_rails_begin)
         reg("homing:home_rails_end", self._on_home_rails_end)
@@ -2283,8 +2299,9 @@ class KRAP:
 
     def _homing_pass(self, newpos):
         """True for a drip move that is a pass of the X/Y home under way:
-        it moves that axis and no other. A probe or a Z home moves Z, so a
-        stale axis can never exempt one."""
+        it moves that axis and no other. A stale axis can only exempt a
+        drip along that axis alone; _xy_home_axis is cleared by begin, end,
+        motor_off and the G28 finally."""
         axis = self._xy_home_axis
         if axis is None or newpos is None:
             return False
