@@ -3377,15 +3377,50 @@ class KRAP:
         a = T["area"]
         return (a.y1 - a.y0) if T["along_y"] else (a.x1 - a.x0)
 
+    def _test_values(self, gcmd, name, defaults, top, what, add_top=True):
+        """The values a test steps through: NAMES=a,b,c; or STEPS=n (5)
+        evenly from NAME_MIN to NAME_MAX (default: the first default to
+        `top`); or the defaults up to `top` (and `top` itself, with
+        add_top)."""
+        listed = self._num_list(gcmd, name + "S", above=0.)
+        if listed:
+            return sorted(set(listed))
+        lo = gcmd.get_float(name + "_MIN", None, above=0.)
+        hi = gcmd.get_float(name + "_MAX", None, above=0.)
+        n = gcmd.get_int("STEPS", None, minval=2, maxval=30)
+        if lo is None and hi is None and n is None:
+            if add_top:
+                return [v for v in defaults if v < top] + [top]
+            return [v for v in defaults if v <= top]
+        lo = defaults[0] if lo is None else lo
+        hi = top if hi is None else hi
+        if hi <= lo:
+            raise gcmd.error("KRAP: %s_MAX must be above %s_MIN (%s %g..%g)"
+                             % (name, name, what, lo, hi))
+        n = n or 5
+        return sorted({round(lo + (hi - lo) * k / (n - 1.)) for k in range(n)})
+
     @staticmethod
-    def _ramp_note(speed, accel, row_len):
+    def _ramp(speed, accel, row_len):
+        """How a row of row_len mm runs at `speed` and `accel`: the distance
+        to reach full speed (and the same again to stop), the top speed
+        actually reached, and the share of the row at full speed."""
+        reach = speed * speed / (2. * accel)
+        if 2. * reach >= row_len:
+            return {"reach": reach, "peak": math.sqrt(accel * row_len),
+                    "full_share": 0.}
+        return {"reach": reach, "peak": speed,
+                "full_share": 1. - 2. * reach / row_len}
+
+    @classmethod
+    def _ramp_note(cls, speed, accel, row_len):
         """A note when the toolhead spends most of each row speeding up and
         slowing down, so it barely scans at `speed`."""
-        ramp = speed * speed / accel             # accel + decel distance
-        if ramp <= 0.5 * row_len:
+        r = cls._ramp(speed, accel, row_len)
+        if r["full_share"] >= 0.5:
             return ""
-        return " (full speed for only %d%% of each row)" % max(
-            0, int(100 * (1 - ramp / row_len)))
+        return " (full speed for only %d%% of each row)" % int(
+            100 * r["full_share"])
 
     def _set_accel(self, accel):
         """Set the toolhead's acceleration limit (quietly when possible)."""
@@ -3423,12 +3458,9 @@ class KRAP:
         max_dev = gcmd.get_float("MAX_DEVIATION", 0.025, above=0.)
         # to put the error in scale: as a share of a typical layer
         layer = gcmd.get_float("LAYER_HEIGHT", 0.2, above=0.)
-        speeds = self._num_list(gcmd, "SPEEDS", above=0.)
-        if speeds:
-            speeds = sorted(speeds)
-        else:
-            speeds = [v for v in (50, 75, 100, 150, 200, 250, 300, 400, 500,
-                                  600, 800, 1000, 1200) if v <= vmax]
+        speeds = self._test_values(
+            gcmd, "SPEED", (50, 75, 100, 150, 200, 250, 300, 400, 500, 600,
+                            800, 1000, 1200), vmax, "speeds", add_top=False)
         speeds = [v for v in speeds if v <= vmax]
         if not speeds:
             raise gcmd.error("KRAP: no test speeds at or below max_velocity"
@@ -3742,7 +3774,8 @@ class KRAP:
                     "offset", "tilt_x", "tilt_y", "runs", "speed", "height",
                     "gain", "rms_after_gain", "max_after_gain"]
         # the newer tests' own columns, only where they have values
-        cols_csv += [k for k in ("accel", "minutes", "bed", "chamber", "coil",
+        cols_csv += [k for k in ("accel", "reach_mm", "peak_speed",
+                                 "full_share", "minutes", "bed", "chamber", "coil",
                                  "step_offset", "step_shape", "step_flat",
                                  "vs_final", "hover_reading", "contact_z",
                                  "probe_error", "tap_spread", "tap_retries")
@@ -3852,9 +3885,8 @@ class KRAP:
         the row ends, where the toolhead turns round, is what acceleration
         changes."""
         now = c.T["accel"]
-        accels = self._num_list(c.gcmd, "ACCELS", above=0.)
-        if not accels:
-            accels = [a for a in (2000, 5000, 10000, 20000) if a < now] + [now]
+        accels = self._test_values(c.gcmd, "ACCEL", (2000, 5000, 10000, 20000),
+                                   now, "accelerations")
         skipped = sorted({a for a in accels if a > now})
         accels = sorted({a for a in accels if a <= now})
         if skipped:
@@ -3871,18 +3903,29 @@ class KRAP:
                 self._set_accel(a)
                 m, sc = c.scan(c.speed, "%06d" % round(a))
                 dg = c.stats(m, ref)
-                c.report("accel %.0f" % a, dg, sc, accel=a, speed=c.speed)
-                if dg:
-                    c.gcmd.respond_info(
-                        "      row ends %.4f mm RMS, middle %.4f%s"
-                        % (dg["rms_ends"], dg["rms_middle"],
-                           self._ramp_note(c.speed, a, row_len)))
+                r = self._ramp(c.speed, a, row_len)
+                c.report("accel %.0f" % a, dg, sc, accel=a, speed=c.speed,
+                         reach_mm=round(r["reach"], 1),
+                         peak_speed=round(r["peak"]),
+                         full_share=round(r["full_share"], 3))
+                c.gcmd.respond_info(
+                    "      %s%s" % (
+                        "full speed after %.0f mm (the same again to stop):"
+                        " %.0f%% of each %.0f mm row at full speed" % (
+                            r["reach"], 100. * r["full_share"], row_len)
+                        if r["full_share"] > 0 else
+                        "never reaches %.0f mm/s: tops out at %.0f mm/s"
+                        " mid-row (needs %.0f mm to reach it, the row is"
+                        " %.0f)" % (c.speed, r["peak"], r["reach"], row_len),
+                        "" if not dg else "; row ends %.4f mm RMS, middle"
+                        " %.4f" % (dg["rms_ends"], dg["rms_middle"])))
         finally:
             self._set_accel(now)
         c.notes.append("all at %.0f mm/s; compared with two slow scans at %.0f"
                        " mm/s (probe noise %.4f mm). Row ends: the two points at"
-                       " each end of every row, where the toolhead turns"
-                       % (c.speed, c.ref_speed, noise))
+                       " each end of every row, where the toolhead turns."
+                       " The time is each whole scan, for accuracy against"
+                       " time" % (c.speed, c.ref_speed, noise))
 
     # ---- waiting and parking, for the tests that take their time --------
     def _wait(self, secs):
