@@ -2577,8 +2577,17 @@ class KRAP:
         return None
 
     def _eddy_bed_mesh_patched(self, pm):
-        """True if bed_mesh.py carries eddy-ng's installer marker. False if
-        the file can't be read."""
+        """True if bed_mesh will rapid-scan with eddy-ng. Asks the code
+        Klipper has loaded first: a bed_mesh.py patched (or reverted by an
+        update) after Klipper started doesn't count until a restart. Falls
+        back to eddy-ng's installer marker in the file."""
+        code = getattr(getattr(type(pm), "start_probe", None), "__code__",
+                       None)
+        consts = getattr(code, "co_consts", ())
+        if "probe_eddy_current" in consts:
+            return False
+        if "eddy" in consts:
+            return True
         try:
             path = getattr(sys.modules.get(type(pm).__module__), "__file__",
                            None)
@@ -2588,6 +2597,11 @@ class KRAP:
                 return "#eddy-ng" in f.read()
         except Exception:
             return False
+
+    @staticmethod
+    def _eddy_ng(name):
+        """An eddy probe that isn't mainline's own (eddy-ng)."""
+        return "eddy" in name and not name.startswith("probe_eddy_current")
 
     def _decline_rapid(self, gcmd, probe_name, eddy_tip):
         """Tell the user, once per klippy session, that the mesh falls back
@@ -2659,13 +2673,8 @@ class KRAP:
         # moves, rather than let bed_mesh probe point by point.
         if kind == "klipper" and not name.startswith("probe_eddy_current") \
                 and not self._eddy_bed_mesh_patched(obj):
-            return self._decline_rapid(gcmd, name, True)
-        params = gcmd.get_command_parameters()
-        profile = params.get("PROFILE", "default")
-        skip = ("PROFILE", "MESH_MIN", "MESH_MAX", "PROBE_COUNT", "ADAPTIVE",
-                "ADAPTIVE_MARGIN")
-        extra = " ".join("%s=%s" % kv for kv in params.items()
-                         if kv[0].upper() not in skip)
+            return self._decline_rapid(gcmd, name, self._eddy_ng(name))
+        profile, extra = self._pass_on(gcmd)
         state = {"used": False, "plan": None, "points": None,
                  "fell_back": False}
         zones_now = zones
@@ -2834,7 +2843,7 @@ class KRAP:
             for f in restore:
                 f()
         if state["fell_back"]:
-            return self._decline_rapid(gcmd, name, True)
+            return self._decline_rapid(gcmd, name, self._eddy_ng(name))
         if not state["used"]:
             gcmd.respond_info("KRAP: bed mesh did not use rapid scan; mesh"
                               " left as Klipper made it")
