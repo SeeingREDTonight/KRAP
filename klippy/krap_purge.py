@@ -713,15 +713,7 @@ class KrapPurge:
     # -- print information
     def print_box(self):
         """Bounding box of the print's objects (exclude_object), or None."""
-        eo = self.printer.lookup_object("exclude_object", None)
-        if eo is None:
-            return None
-        st = eo.get_status(self.core.reactor.monotonic())
-        pts = [p for o in st.get("objects", []) for p in o.get("polygon", [])]
-        if not pts:
-            return None
-        return krap.Rect(min(p[0] for p in pts), min(p[1] for p in pts),
-                         max(p[0] for p in pts), max(p[1] for p in pts))
+        return krap.object_bounds(self.printer, self.core.reactor)
 
     def print_time(self):
         sd = self.printer.lookup_object("virtual_sdcard", None)
@@ -963,28 +955,18 @@ class KrapPurge:
         return rank * 10000 + along + 0.5 * math.hypot(gx, gy)
 
     # -- moving
-    def _travel(self, target, speed):
+    def _travel(self, target):
         """XY travel to target around the red zones (all enabled zones)."""
-        th = self.printer.lookup_object("toolhead")
-        cur = th.get_position()
+        cur = self.printer.lookup_object("toolhead").get_position()
         zones = [z for z in self.core.zones.values() if z.enabled]
-        start = (cur[0], cur[1])
         m = self.core.machine
         mid = ((m.bed.x0 + m.bed.x1) / 2., (m.bed.y0 + m.bed.y1) / 2.)
-        routes = [[target], [(start[0], target[1]), target],
-                  [(target[0], start[1]), target], [mid, target],
-                  [(start[0], mid[1]), (target[0], mid[1]), target],
-                  [(mid[0], start[1]), (mid[0], target[1]), target]]
-        for route in routes:
-            pts = [start] + route
-            if not all(self.core.planner.nozzle_ok(zones, p) for p in route):
-                continue
-            if any(krap.find_hit(zones, pts[k], pts[k + 1], 2)
-                   for k in range(len(pts) - 1)):
-                continue
-            return route
-        raise self.printer.command_error(
-            "KRAP: no clear route to the purge")
+        route = krap.clear_route(self.core.planner, zones, (cur[0], cur[1]),
+                                 target, mid, extra=True)
+        if route is None:
+            raise self.printer.command_error(
+                "KRAP: no clear route to the purge")
+        return route
 
     def _gcode_offset(self):
         """How far G-code coordinates sit from the machine's (G-code offsets
@@ -1035,7 +1017,7 @@ class KrapPurge:
         lines = ["G90"]
         if gz < z_travel:
             lines.append("G0 Z%.3f F600" % z_travel)
-        for p in self._travel(xy, vel * 60):
+        for p in self._travel(xy):
             lines.append("G0 X%.3f Y%.3f F%.0f" % (p[0], p[1], vel * 60))
         lines.append("G0 Z%.3f F600" % z_end)
         return lines

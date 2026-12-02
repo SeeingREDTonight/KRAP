@@ -585,6 +585,41 @@ def write_file(path, body):
     os.replace(path + ".tmp", path)
 
 
+def clear_route(planner, zones, start, target, mid, extra=False):
+    """The first clear XY route from start to target, as waypoints after
+    start, or None: straight, an L either way, or via mid; with extra, also
+    two dog-legs through mid's row and column. Each waypoint must be a
+    safe nozzle spot and each leg clear of the zones."""
+    routes = [[target], [(start[0], target[1]), target],
+              [(target[0], start[1]), target], [mid, target]]
+    if extra:
+        routes += [[(start[0], mid[1]), (target[0], mid[1]), target],
+                   [(mid[0], start[1]), (mid[0], target[1]), target]]
+    for route in routes:
+        pts = [start] + route
+        if not all(planner.nozzle_ok(zones, p) for p in route):
+            continue
+        if any(find_hit(zones, pts[k], pts[k + 1], 2)
+               for k in range(len(pts) - 1)):
+            continue
+        return route
+    return None
+
+
+def object_bounds(printer, reactor):
+    """Bounding box of the print's objects (exclude_object polygons), or
+    None when there are none. Objects without a polygon are skipped."""
+    eo = printer.lookup_object("exclude_object", None)
+    if eo is None:
+        return None
+    objs = eo.get_status(reactor.monotonic()).get("objects", [])
+    pts = [pt for o in objs for pt in (o.get("polygon") or [])]
+    if not pts:
+        return None
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    return Rect(min(xs), min(ys), max(xs), max(ys))
+
+
 def path_length(pts):
     return sum(math.hypot(q[0] - p[0], q[1] - p[1])
                for p, q in zip(pts, pts[1:]))
@@ -2208,16 +2243,11 @@ class KRAP:
             gcmd.respond_info("KRAP: BLOCKED by '%s' %s" % (zone.name, path))
 
     def _object_area(self, margin):
-        eo = self.printer.lookup_object("exclude_object", None)
-        if eo is None:
+        box = object_bounds(self.printer, self.reactor)
+        if box is None:
             return None
-        objs = eo.get_status(self.reactor.monotonic()).get("objects", [])
-        pts = [pt for o in objs for pt in (o.get("polygon") or [])]
-        if not pts:
-            return None
-        xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-        return Rect(min(xs) - margin, min(ys) - margin,
-                    max(xs) + margin, max(ys) + margin)
+        return Rect(box.x0 - margin, box.y0 - margin,
+                    box.x1 + margin, box.y1 + margin)
 
     cmd_KRAP_MESH_help = ("BED_MESH_CALIBRATE over the largest area whose"
                           " scan stays out of the red zones. ADAPTIVE=1"
@@ -2303,20 +2333,12 @@ class KRAP:
         reach = self.planner.probe_reach()
         xo, yo = self.machine.offset
         mid = ((reach.x0 + reach.x1) / 2. - xo, (reach.y0 + reach.y1) / 2. - yo)
-        routes = [[target], [(start[0], target[1]), target],
-                  [(target[0], start[1]), target], [mid, target]]
-        for route in routes:
-            pts = [start] + route
-            if not all(self.planner.nozzle_ok(zones, p) for p in route):
-                continue
-            if any(find_hit(zones, pts[k], pts[k + 1], 2)
-                   for k in range(len(pts) - 1)):
-                continue
-            for p in route:
-                th.manual_move([p[0], p[1], None], speed)
-            return
-        raise self.printer.command_error(
-            "KRAP: no clear route to the next mesh area")
+        route = clear_route(self.planner, zones, start, target, mid)
+        if route is None:
+            raise self.printer.command_error(
+                "KRAP: no clear route to the next mesh area")
+        for p in route:
+            th.manual_move([p[0], p[1], None], speed)
 
     def _mesh_counts(self, gcmd):
         v = self._num_list(gcmd, "PROBE_COUNT", conv=int, minval=3,
@@ -2436,15 +2458,15 @@ class KRAP:
                 opts.sort(key=lambda t: t[:4])
                 for _d, _i, _rr, _l, cand, lg in opts:
                     if prev is None or connect(prev, lg[0][0]) is not None:
-                        choice = (cand, [lg])
+                        choice = (cand, lg)
                         break
                 if choice:
                     break
             if choice is None:
                 return None
-            blk, options = choice
+            blk, legs_ = choice
             todo.remove(blk)
-            for n, (start, end) in enumerate(options[0]):
+            for start, end in legs_:
                 if prev is not None:
                     route = connect(prev, start)
                     if route is None:
@@ -3411,20 +3433,13 @@ class KRAP:
         start = (cur[0], cur[1])
         mid = ((self.machine.travel.x0 + self.machine.travel.x1) / 2.,
                (self.machine.travel.y0 + self.machine.travel.y1) / 2.)
-        for route in ([pt], [(start[0], pt[1]), pt], [(pt[0], start[1]), pt],
-                      [mid, pt]):
-            pts = [start] + route
-            if not all(self.planner.nozzle_ok(zones, q) for q in route):
-                continue
-            if any(find_hit(zones, pts[k], pts[k + 1], 2)
-                   for k in range(len(pts) - 1)):
-                continue
-            for q in route:
-                th.manual_move([q[0], q[1], None], speed)
-            gcmd.respond_info("KRAP: at the %s centre, X%.2f Y%.2f"
-                              % (target, pt[0], pt[1]))
-            return
-        raise gcmd.error("KRAP: no clear route to the %s centre" % target)
+        route = clear_route(self.planner, zones, start, pt, mid)
+        if route is None:
+            raise gcmd.error("KRAP: no clear route to the %s centre" % target)
+        for q in route:
+            th.manual_move([q[0], q[1], None], speed)
+        gcmd.respond_info("KRAP: at the %s centre, X%.2f Y%.2f"
+                          % (target, pt[0], pt[1]))
 
     cmd_KRAP_SCAN_SPEED_TEST_help = (
         "Find the fastest accurate mesh scan speed: slow reference scans,"
@@ -3854,7 +3869,7 @@ class KRAP:
         try:
             r1, _t = scan(ref_speed, "krap_speed_ref_a")
             r2, _t = scan(ref_speed, "krap_speed_ref_b")
-            ref = [[(a + b) / 2. for a, b in zip(x, y)] for x, y in zip(r1, r2)]
+            ref = self._avg_matrix([r1, r2])
             dg = stats(r2, r1)
             if dg:
                 log_scans[1]["vs_ref_a"] = dg
