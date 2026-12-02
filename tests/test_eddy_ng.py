@@ -157,6 +157,30 @@ def test_runtime_fallback_is_caught_and_declined(monkeypatch):
     assert "iter_rapid_path" not in vars(bm.pm)
     assert "start_probe" not in vars(bm.pm.probe_helper)
     assert bm.pm.rapid_scan_helper.finalize_callback == bm.orig_finalize
+    info = p.lookup_object("gcode").info
+    assert sum("meshes around the zones without it" in m for m in info) == 1
+    assert any("eddy-ng's install.sh" in m for m in info)
+
+
+class NamedProbe:
+    def __init__(self, name):
+        self.name = name
+
+    def get_status(self, eventtime=None):
+        return {"name": self.name}
+
+
+def test_probe_eddy_current_skips_the_marker_check(monkeypatch):
+    k, p, bm = setup_mainline(patched=False)           # bed_mesh as shipped
+    p.add_object("probe", NamedProbe("probe_eddy_current btt"))
+    asked = []
+    monkeypatch.setattr(k, "_eddy_bed_mesh_patched",
+                        lambda pm: asked.append(pm) or False)
+    assert k._rapid_mesh(fakes.FakeGCmd(p, {"METHOD": "rapid_scan"}), k._zone_list()) is True
+    assert asked == []
+    assert bm.rapid_calls == 1 and bm.pm.point_probe_calls == 0
+    assert not any("meshes around the zones without it" in m
+                   for m in p.lookup_object("gcode").info)
 
 
 def test_decline_notice_once_per_session(monkeypatch):
@@ -320,6 +344,15 @@ def test_kalico_declines_for_probe_named_by_PROBE_that_cannot_scan():
     k, p, bm = setup_kalico(probes={"eddy": True, "tap": False}, default="eddy")
     gcmd = fakes.FakeGCmd(p, {"METHOD": "rapid_scan", "PROBE": "tap"})
     assert k._rapid_mesh(gcmd, k._zone_list()) is False and bm.scans == 0
+
+
+def test_kalico_takes_over_for_scanning_probe_named_by_PROBE():
+    k, p, bm = setup_kalico(probes={"tap": False, "eddy": True}, default="tap")
+    gcmd = fakes.FakeGCmd(p, {"METHOD": "rapid_scan", "PROBE": "eddy"})
+    assert k._rapid_mesh(gcmd, k._zone_list()) is True
+    assert bm.scans == 1 and bm.point_probe_calls == 0
+    assert not any("meshes around the zones without it" in m
+                   for m in p.lookup_object("gcode").info)
 
 
 def test_kalico_without_probe_list_uses_probe_object():
