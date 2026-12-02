@@ -537,8 +537,7 @@ async function loadProfiles(force) {
   if (!CMP.on) return;
   if (!force && CMP.profiles && Date.now() - CMP.at < 5000) return;
   try {
-    const res = await fetch("/printer/objects/query?bed_mesh=profiles", {cache: "no-store"});
-    CMP.profiles = (await res.json()).result.status.bed_mesh.profiles || {};
+    CMP.profiles = (await fetchStatus("bed_mesh=profiles")).bed_mesh.profiles || {};
     CMP.at = Date.now();
     const names = Object.keys(CMP.profiles).sort();
     for (const [sel, key, def] of [["hmA", "a", names.find(n => n.startsWith("krap_speed_0")) || names[0]],
@@ -925,13 +924,13 @@ async function setZone(cb, zone) {
     { cb.checked = !enable; return; }
   try {
     await gcode(`KRAP_SET ENABLE=${enable ? 1 : 0}` + (zone ? ` ZONE=${zone}` : ""));
-    zonesKey = ""; await tick();
+    zonesKey = ""; await refreshNow();
   } catch (e) { cb.checked = !enable; showMsg("KRAP_SET failed: " + e.message); }
 }
 $("globalTog").addEventListener("change", e => setZone(e.target, null));
 $("recalc").addEventListener("click", async () => {
   $("recalcNote").textContent = "running…";
-  try { await gcode("KRAP_CALC"); $("recalcNote").textContent = "done (full output in the console)"; await tick(); }
+  try { await gcode("KRAP_CALC"); $("recalcNote").textContent = "done (full output in the console)"; await refreshNow(); }
   catch (e) { $("recalcNote").textContent = "failed: " + e.message; }
 });
 $("exportBtn").addEventListener("click", async () => {
@@ -972,13 +971,18 @@ $("map").addEventListener("pointerleave", () => $("readout").textContent = "Hove
 window.addEventListener("resize", () => { render(); renderHeightmap(); spKey = ""; renderSpeed(); });
 renderLayers();
 // one request at a time, and none while the tab is hidden
-let polling = false;
-async function poll() {
-  if (polling) return;
-  polling = true;
-  try { if (!document.hidden) await tick(); }
-  finally { polling = false; }
+let polling = null;                 // the update in flight, if any
+function poll() {
+  if (!polling)
+    polling = (async () => {
+      await null;   // run after `polling` is set, even when there's nothing to await
+      try { if (!document.hidden) await tick(); }
+      finally { polling = null; }
+    })();
+  return polling;
 }
+// after a button: wait for any update already running, then fetch afresh
+async function refreshNow() { if (polling) await polling; await poll(); }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) poll(); });
 (function loop() { poll().finally(() => setTimeout(loop, POLL_MS)); })();
 })();

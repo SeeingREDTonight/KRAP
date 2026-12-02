@@ -494,10 +494,7 @@ def _bbox(strokes, pad=0.):
                      max(ys) + pad)
 
 
-def _path_len(stroke):
-    return sum(math.hypot(stroke[k + 1][0] - stroke[k][0],
-                          stroke[k + 1][1] - stroke[k][1])
-               for k in range(len(stroke) - 1))
+_path_len = krap.path_length          # length of a stroke, X/Y only
 
 
 def parse_time(text):

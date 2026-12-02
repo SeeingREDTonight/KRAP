@@ -450,11 +450,6 @@ class Grid:
         i0, i1, j0, j1 = ix
         return Rect(self.xs[i0], self.ys[j0], self.xs[i1], self.ys[j1])
 
-    def point_clear(self, i, j, obstacles):
-        x, y = self.xs[i], self.ys[j]
-        return not any(o.x0 < x < o.x1 and o.y0 < y < o.y1
-                       for o in obstacles)
-
 
 def _edge_candidates(vals, lows, highs):
     """Grid indices a scan edge can sit on: the ends, and the last/first
@@ -539,6 +534,42 @@ def plan_cover(grid, obstacles, max_scans=4, min_points=3):
     return scans, covered
 
 
+def write_file(path, body):
+    """Write through a temporary file and rename it into place, so nothing
+    ever reads half a file. body: text or bytes."""
+    with open(path + ".tmp", "wb" if isinstance(body, bytes) else "w") as f:
+        f.write(body)
+    os.replace(path + ".tmp", path)
+
+
+def path_length(pts):
+    return sum(math.hypot(q[0] - p[0], q[1] - p[1])
+               for p, q in zip(pts, pts[1:]))
+
+
+def shortest_detour(a, b, lanes, clear):
+    """Shortest route from a to b (the points after a, ending at b):
+    straight, L-shaped, or out to one of the clear `lanes` (Y values), along
+    it and back, around an obstacle. clear([a, ...]) says whether a route
+    is zone-free. None when no candidate is."""
+    cands = [[b], [(a[0], b[1]), b], [(b[0], a[1]), b]]
+    cands += [[(a[0], ly), (b[0], ly), b] for ly in lanes]
+    best = None
+    for route in cands:
+        pts = [a] + route
+        if clear(pts):
+            ln = path_length(pts)
+            if best is None or ln < best[0]:
+                best = (ln, route)
+    return None if best is None else best[1]
+
+
+def _median(vals):
+    """The middle value (the upper one of the two middles when even)."""
+    s = sorted(vals)
+    return s[len(s) // 2]
+
+
 def slope_fill(matrix, measured):
     """Fill unmeasured points by continuing the slope of the nearest two
     measured points along each row and column, averaged, and kept within
@@ -613,13 +644,14 @@ def qgl_adjust(pts, z, c):
     return [avg - v for v in h]
 
 
-def _solve(A, b):
-    """Gaussian elimination for a small dense system."""
+def _solve(A, b, eps=1e-18):
+    """Gaussian elimination for a small dense system; ZeroDivisionError
+    when a pivot is under eps (singular)."""
     n = len(b)
     M = [list(A[i]) + [b[i]] for i in range(n)]
     for col in range(n):
         piv = max(range(col, n), key=lambda r: abs(M[r][col]))
-        if abs(M[piv][col]) < 1e-18:
+        if abs(M[piv][col]) < eps:
             raise ZeroDivisionError("singular")
         M[col], M[piv] = M[piv], M[col]
         for r in range(n):
@@ -1159,6 +1191,8 @@ class KRAP:
         self.toolhead = None
         self.kin = None
         self.plan = {}
+        # the same plan unrounded, for KRAP_CALC's printout
+        self._plan_parts = None
         self.last_mesh = None
         self.speed_test = None      # last scan speed test, this session
         self.scan_tests = {}        # last mesh experiments, this session
@@ -1429,10 +1463,7 @@ class KRAP:
             self.mesh_masks = masks
             self.data_rev += 1
             if self.mesh_file:
-                tmp = self.mesh_file + ".tmp"
-                with open(tmp, "w") as f:
-                    json.dump(self.mesh_masks, f)
-                os.replace(tmp, self.mesh_file)
+                write_file(self.mesh_file, json.dumps(self.mesh_masks))
         except Exception:
             logging.exception("KRAP: could not record the filled points")
 
@@ -1455,11 +1486,7 @@ class KRAP:
         if not self.qgl_file:
             return
         try:
-            tmp = self.qgl_file + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump(self.qgl_data, f, indent=1)
-            import os
-            os.replace(tmp, self.qgl_file)
+            write_file(self.qgl_file, json.dumps(self.qgl_data, indent=1))
         except (IOError, OSError):
             logging.exception("KRAP: could not save %s", self.qgl_file)
 
@@ -1726,6 +1753,7 @@ class KRAP:
 
     # ---- cached plan for get_status (read by the KRAP page) --------------
     def _refresh_plan(self):
+        self._plan_parts = None
         try:
             m, zones = self.machine, self._zone_list()
             reach = self.planner.probe_reach()
@@ -1773,9 +1801,12 @@ class KRAP:
                     "corrections": len(self.qgl_data.get("transitions", [])),
                 },
             }
+            parts = {"reach": reach, "mesh": mesh, "qgl": qgl, "home": home,
+                     "res": res, "continuous": None, "multi": None}
             cont = (self._plan_continuous(zones)
                     if self.full_mesh == "continuous" else None)
             if cont and any(not c for row in cont[3] for c in row):
+                parts["continuous"] = cont
                 grid, rows, path, reached = cont
                 n = sum(1 for row in reached for c in row if c)
                 xo, yo = m.offset
@@ -1797,6 +1828,7 @@ class KRAP:
             elif self.full_mesh in ("continuous", "multi"):
                 planned = self._plan_multi(zones)
                 if planned and len(planned[1]) > 1:
+                    parts["multi"] = planned
                     grid, scans, covered = planned
                     n = sum(1 for row in covered for c in row if c)
                     self.plan.update({
@@ -1810,6 +1842,7 @@ class KRAP:
                             for j in range(grid.ny) for i in range(grid.nx)
                             if not covered[j][i]],
                     })
+            self._plan_parts = parts
         except Exception as e:
             logging.exception("KRAP: plan failed")
             self.plan = {"error": str(e)}
@@ -2091,20 +2124,7 @@ class KRAP:
                         if ints})
 
         def connect(a, b):
-            """Shortest zone-free route a -> b: straight, L-shaped, or out
-            to a clear lane, along it, and back (around an obstacle)."""
-            cands = [[b], [(a[0], b[1]), b], [(b[0], a[1]), b]]
-            cands += [[(a[0], ly), (b[0], ly), b] for ly in lanes]
-            best = None
-            for route in cands:
-                pts = [a] + route
-                if clear_route(pts):
-                    ln = sum(math.hypot(pts[k + 1][0] - pts[k][0],
-                                        pts[k + 1][1] - pts[k][1])
-                             for k in range(len(pts) - 1))
-                    if best is None or ln < best[0]:
-                        best = (ln, route)
-            return None if best is None else best[1]
+            return shortest_detour(a, b, lanes, clear_route)
 
         def legs(blk, rev_rows, first_ltr):
             seq = list(reversed(blk)) if rev_rows else list(blk)
@@ -2157,16 +2177,67 @@ class KRAP:
                 reached[j][i] = True
         return grid, rows, path, reached
 
+    # ---- plumbing shared by the full-bed mesh modes ---------------------
+    # what KRAP sets itself on the base command; everything else is passed on
+    MESH_OWN_PARAMS = ("PROFILE", "MESH_MIN", "MESH_MAX", "PROBE_COUNT",
+                       "ADAPTIVE", "ADAPTIVE_MARGIN")
+
+    def _mesh_target(self):
+        """bed_mesh, when it can take a mesh KRAP builds; else None."""
+        bm = self.printer.lookup_object("bed_mesh", None)
+        if bm is None or not all(hasattr(bm, n) for n in (
+                "get_mesh", "set_mesh", "save_profile")):
+            return None
+        return bm
+
+    def _pass_on(self, gcmd):
+        """(profile, the user's other parameters for the base command)."""
+        params = gcmd.get_command_parameters()
+        extra = " ".join("%s=%s" % kv for kv in params.items()
+                         if kv[0].upper() not in self.MESH_OWN_PARAMS)
+        return params.get("PROFILE", "default"), extra
+
+    def _base_mesh(self, area_args, counts, profile, extra):
+        """One scan by the real BED_MESH_CALIBRATE."""
+        cmd = "%s %s PROBE_COUNT=%d,%d PROFILE=%s" % (
+            self.mesh_base, area_args, counts[0], counts[1], profile)
+        if extra:
+            cmd += " " + extra
+        self.gcode.run_script_from_command(cmd)
+
+    def _save_filled(self, bm, cls, mp, matrix, measured, profile, xs, ys,
+                     gcmd, rect, **record):
+        """Slope-fill the points not measured, make the mesh active, save
+        it as `profile` and note it for the KRAP page. gcmd: say so in the
+        console. Returns how many points were filled."""
+        filled = slope_fill(matrix, measured)
+        try:
+            mesh = cls(mp, profile)
+        except TypeError:
+            mesh = cls(mp)
+        mesh.build_mesh(matrix)
+        bm.set_mesh(mesh)
+        bm.save_profile(profile)
+        self._remember_mask(bm, profile, measured)
+        record.update({
+            "rect": rect, "requested": rect, "adaptive": False,
+            "adaptive_mode": None, "filled": filled,
+            "filled_points": [[round(xs[i], 3), round(ys[j], 3)]
+                              for j in range(len(ys)) for i in range(len(xs))
+                              if not measured[j][i]]})
+        self.last_mesh = record
+        if gcmd is not None:
+            gcmd.respond_info("KRAP: %d points filled by slope; saved as '%s'"
+                              % (filled, profile))
+        return filled
+
     def _continuous_mesh(self, gcmd, zones):
         """Full mesh in one Beacon scan along a custom path. Beacon's own
         sampling, zero reference and matrix code do the work; KRAP swaps in
         the path for this one call and slope-fills the points the path
         can't reach. Returns False when that isn't possible here."""
-        bm = self.printer.lookup_object("bed_mesh", None)
-        if bm is None or not all(hasattr(bm, n) for n in (
-                "get_mesh", "set_mesh", "save_profile")):
-            return False
-        if not self._beacon_scan(gcmd):
+        bm = self._mesh_target()
+        if bm is None or not self._beacon_scan(gcmd):
             return False
         helper = handler_owner(
             self.gcode.ready_gcode_handlers.get(self.mesh_base))
@@ -2180,12 +2251,7 @@ class KRAP:
         n_reached = sum(1 for row in reached for c in row if c)
         if n_reached == grid.nx * grid.ny:
             return False             # nothing in the way: plain scan
-        params = gcmd.get_command_parameters()
-        profile = params.get("PROFILE", "default")
-        skip = ("PROFILE", "MESH_MIN", "MESH_MAX", "PROBE_COUNT", "ADAPTIVE",
-                "ADAPTIVE_MARGIN")
-        extra = " ".join("%s=%s" % kv for kv in params.items()
-                         if kv[0].upper() not in skip)
+        profile, extra = self._pass_on(gcmd)
         speed = gcmd.get_float("SPEED", 100., above=0.)
         widths = sorted({i1 - i0 + 1 for _j, i0, i1 in rows})
         gcmd.respond_info(
@@ -2199,9 +2265,9 @@ class KRAP:
             matrix, faulty = orig_matrix(raw_clusters, mask)
             # cells the path never visits are left uninitialised by Beacon;
             # give them a finite stand-in, KRAP replaces them below
-            vals = sorted(float(matrix[(y, x)]) for (x, y) in raw_clusters
-                          if reached[y][x] and matrix[(y, x)] == matrix[(y, x)])
-            stand_in = vals[len(vals) // 2] if vals else 0.
+            vals = [float(matrix[(y, x)]) for (x, y) in raw_clusters
+                    if reached[y][x] and matrix[(y, x)] == matrix[(y, x)]]
+            stand_in = _median(vals) if vals else 0.
             for y in range(grid.ny):
                 for x in range(grid.nx):
                     if not reached[y][x] and (x, y) not in raw_clusters:
@@ -2211,12 +2277,8 @@ class KRAP:
         helper._generate_matrix = gen_matrix
         try:
             self._goto_safe(path[0], speed)
-            cmd = ("%s %s PROBE_COUNT=%d,%d PROFILE=%s"
-                   % (self.mesh_base, grid.mesh_args(grid.rect), grid.nx,
-                      grid.ny, profile))
-            if extra:
-                cmd += " " + extra
-            self.gcode.run_script_from_command(cmd)
+            self._base_mesh(grid.mesh_args(grid.rect), (grid.nx, grid.ny),
+                            profile, extra)
         finally:
             for n in ("_generate_path", "_generate_matrix"):
                 helper.__dict__.pop(n, None)
@@ -2225,29 +2287,11 @@ class KRAP:
         if (mp is None or mp["x_count"] != grid.nx or mp["y_count"] != grid.ny):
             raise self.printer.command_error(
                 "KRAP: continuous mesh result not in the expected form")
-        matrix = [list(r) for r in zm.get_probed_matrix()]
-        filled = slope_fill(matrix, reached)
-        mp = dict(mp)
-        try:
-            mesh = type(zm)(mp, profile)
-        except TypeError:
-            mesh = type(zm)(mp)
-        mesh.build_mesh(matrix)
-        bm.set_mesh(mesh)
-        bm.save_profile(profile)
-        self._remember_mask(bm, profile, reached)
-        self.last_mesh = {
-            "rect": grid.rect.as_list(), "requested": grid.rect.as_list(),
-            "adaptive": False, "adaptive_mode": None,
-            "path": [[round(x + self.machine.offset[0], 3),
-                      round(y + self.machine.offset[1], 3)] for x, y in path],
-            "filled": filled,
-            "filled_points": [[round(grid.xs[i], 3), round(grid.ys[j], 3)]
-                              for j in range(grid.ny) for i in range(grid.nx)
-                              if not reached[j][i]],
-        }
-        gcmd.respond_info("KRAP: %d points filled by slope; saved as '%s'"
-                          % (filled, profile))
+        self._save_filled(
+            bm, type(zm), dict(mp), [list(r) for r in zm.get_probed_matrix()],
+            reached, profile, grid.xs, grid.ys, gcmd, rect=grid.rect.as_list(),
+            path=[[round(x + self.machine.offset[0], 3),
+                   round(y + self.machine.offset[1], 3)] for x, y in path])
         return True
 
     # ---- rapid_scan adapter (Klipper / Kalico native bed mesh) ----------
@@ -2314,21 +2358,8 @@ class KRAP:
         path, order, reached, prev = [], [], set(), None
 
         def route(a, b):
-            """Shortest zone-free route a -> b: straight, L-shaped, or out
-            to a clear row, along it and back (around an obstacle)."""
-            cands = [[b], [(a[0], b[1]), b], [(b[0], a[1]), b]]
-            cands += [[(a[0], ly), (b[0], ly), b] for ly in lanes]
-            best = None
-            for r in cands:
-                pts = [a] + r
-                if all(move_clear(pts[k], pts[k + 1])
-                       for k in range(len(pts) - 1)):
-                    ln = sum(math.hypot(pts[k + 1][0] - pts[k][0],
-                                        pts[k + 1][1] - pts[k][1])
-                             for k in range(len(pts) - 1))
-                    if best is None or ln < best[0]:
-                        best = (ln, r)
-            return None if best is None else best[1]
+            return shortest_detour(a, b, lanes, lambda pts: all(
+                move_clear(pts[k], pts[k + 1]) for k in range(len(pts) - 1)))
 
         def seq(blk, rev_rows, first_ltr):
             out = []
@@ -2426,9 +2457,8 @@ class KRAP:
         """Full-bed METHOD=rapid_scan on Klipper/Kalico's own bed mesh: KRAP
         supplies the scan path (reachable points only, routed around the
         red zones) and fills the rest. Returns False to fall back."""
-        bm = self.printer.lookup_object("bed_mesh", None)
-        if bm is None or not all(hasattr(bm, n) for n in (
-                "get_mesh", "set_mesh", "save_profile")):
+        bm = self._mesh_target()
+        if bm is None:
             return False
         backend = self._rapid_backend(bm)
         if backend is None:
@@ -2458,12 +2488,7 @@ class KRAP:
         plan = self.plan_rapid(pts, None, zones)
         if plan is None or len(plan["reached"]) == len(pts):
             return False
-        params = gcmd.get_command_parameters()
-        profile = params.get("PROFILE", "default")
-        skip = ("PROFILE", "MESH_MIN", "MESH_MAX", "PROBE_COUNT", "ADAPTIVE",
-                "ADAPTIVE_MARGIN")
-        extra = " ".join("%s=%s" % kv for kv in params.items()
-                         if kv[0].upper() not in skip)
+        profile, extra = self._pass_on(gcmd)
         state = {"used": False, "plan": None, "points": None}
         zones_now = zones
 
@@ -2527,8 +2552,7 @@ class KRAP:
                         "KRAP: rapid scan returned no reading for %d of the"
                         " %d points on its path: mesh not made"
                         % (missing or len(reached), len(reached)))
-                zs = sorted(r[2] for r in got.values())
-                med = zs[len(zs) // 2]
+                med = _median(r[2] for r in got.values())
                 full = []
                 for i, (x, y) in enumerate(state["points"]):
                     r = got.get(i)
@@ -2584,8 +2608,7 @@ class KRAP:
                         zres = r
                     else:
                         got[idx] = r
-                zs = sorted(r.bed_z for r in got.values())
-                med = zs[len(zs) // 2]
+                med = _median(r.bed_z for r in got.values())
                 r0 = results[0]
                 full = []
                 for i, (x, y) in enumerate(state["points"]):
@@ -2610,12 +2633,8 @@ class KRAP:
             xo, yo = self.machine.offset
             self._goto_safe((sx - xo, sy - yo),
                             gcmd.get_float("SPEED", 100., above=0.))
-            cmd = ("%s %s PROBE_COUNT=%d,%d PROFILE=%s"
-                   % (self.mesh_base, grid.mesh_args(grid.rect), grid.nx,
-                      grid.ny, profile))
-            if extra:
-                cmd += " " + extra
-            self.gcode.run_script_from_command(cmd)
+            self._base_mesh(grid.mesh_args(grid.rect), (grid.nx, grid.ny),
+                            profile, extra)
         finally:
             for f in restore:
                 f()
@@ -2641,35 +2660,16 @@ class KRAP:
         for i, (x, y) in enumerate(points):
             if i in reached:
                 measured[ys.index(round(y, 3))][xs.index(round(x, 3))] = True
-        filled = slope_fill(matrix, measured)
-        try:
-            mesh = type(zm)(mp, profile)
-        except TypeError:
-            mesh = type(zm)(mp)
-        mesh.build_mesh(matrix)
-        bm.set_mesh(mesh)
-        bm.save_profile(profile)
-        self._remember_mask(bm, profile, measured)
-        xo, yo = self.machine.offset
-        self.last_mesh = {
-            "rect": [xs[0], ys[0], xs[-1], ys[-1]],
-            "requested": [xs[0], ys[0], xs[-1], ys[-1]],
-            "adaptive": False, "adaptive_mode": None, "filled": filled,
-            "filled_points": [[xs[i], ys[j]] for j in range(len(ys))
-                              for i in range(len(xs)) if not measured[j][i]],
-        }
-        gcmd.respond_info("KRAP: %d points filled by slope; saved as '%s'"
-                          % (filled, profile))
+        self._save_filled(bm, type(zm), mp, matrix, measured, profile, xs, ys,
+                          gcmd, rect=[xs[0], ys[0], xs[-1], ys[-1]])
         return True
 
     def _multi_mesh(self, gcmd, zones):
         """Full mesh from several Beacon/Klipper scans, stitched onto one
         grid. Returns False (and does nothing) when one scan is enough or
         the bed mesh interface isn't what KRAP expects."""
-        bm = self.printer.lookup_object("bed_mesh", None)
-        if bm is None or self.mesh_cfg is None or not all(
-                hasattr(bm, n) for n in ("get_mesh", "set_mesh",
-                                         "save_profile")):
+        bm = self._mesh_target()
+        if bm is None or self.mesh_cfg is None:
             return False
         counts = self._mesh_counts(gcmd)
         if counts is not None and self.mesh_spacing:
@@ -2684,12 +2684,7 @@ class KRAP:
         region = grid.rect
         if len(scans) <= 1:
             return False
-        params = gcmd.get_command_parameters()
-        profile = params.get("PROFILE", "default")
-        skip = ("PROFILE", "MESH_MIN", "MESH_MAX", "PROBE_COUNT", "ADAPTIVE",
-                "ADAPTIVE_MARGIN")
-        extra = " ".join("%s=%s" % kv for kv in params.items()
-                         if kv[0].upper() not in skip)
+        profile, extra = self._pass_on(gcmd)
         speed = gcmd.get_float("SPEED", 100., above=0.)
         xo, yo = self.machine.offset
         npts = sum(1 for row in covered for c in row if c)
@@ -2709,12 +2704,7 @@ class KRAP:
                     % (k + 1, len(scans), r.fmt(), cnt[0], cnt[1]))
                 self._goto_safe(((r.x0 + r.x1) / 2. - xo,
                                  (r.y0 + r.y1) / 2. - yo), speed)
-                cmd = ("%s %s PROBE_COUNT=%d,%d PROFILE=%s"
-                       % (self.mesh_base, grid.mesh_args(r),
-                          cnt[0], cnt[1], name))
-                if extra:
-                    cmd += " " + extra
-                self.gcode.run_script_from_command(cmd)
+                self._base_mesh(grid.mesh_args(r), cnt, name, extra)
                 zm = bm.get_mesh()
                 ok = zm is not None and all(
                     hasattr(zm, n) for n in ("get_probed_matrix",
@@ -2745,8 +2735,7 @@ class KRAP:
                 shared = [p for p in part if p in values]
                 off = 0.
                 if shared:
-                    d = sorted(values[p] - part[p] for p in shared)
-                    off = d[len(d) // 2]
+                    off = _median(values[p] - part[p] for p in shared)
                 offsets.append((off, len(shared)))
                 for p, v in part.items():
                     v += off
@@ -2755,19 +2744,15 @@ class KRAP:
                       for j in range(grid.ny)]
             measured = [[(i, j) in values for i in range(grid.nx)]
                         for j in range(grid.ny)]
-            filled = slope_fill(matrix, measured)
             cls, mp = template
             mp.update({"min_x": region.x0, "max_x": region.x1,
                        "min_y": region.y0, "max_y": region.y1,
                        "x_count": grid.nx, "y_count": grid.ny})
-            try:
-                mesh = cls(mp, profile)
-            except TypeError:
-                mesh = cls(mp)
-            mesh.build_mesh(matrix)
-            bm.set_mesh(mesh)
-            bm.save_profile(profile)
-            self._remember_mask(bm, profile, measured)
+            filled = self._save_filled(
+                bm, cls, mp, matrix, measured, profile, grid.xs, grid.ys,
+                None, rect=region.as_list(),
+                scans=[grid.rect_of(ix).as_list() for ix in scans],
+                stitch_offsets=[round(o, 4) for o, _n in offsets])
         except Exception as e:
             if parts:
                 # put back the first (largest) scan so a usable mesh is active
@@ -2788,16 +2773,6 @@ class KRAP:
                         "BED_MESH_PROFILE REMOVE=%s" % (name,))
                 except Exception:
                     logging.exception("KRAP: could not remove %s", name)
-        self.last_mesh = {
-            "rect": region.as_list(), "requested": region.as_list(),
-            "adaptive": False, "adaptive_mode": None,
-            "scans": [grid.rect_of(ix).as_list() for ix in scans],
-            "filled": filled,
-            "filled_points": [[round(grid.xs[i], 3), round(grid.ys[j], 3)]
-                              for j in range(grid.ny) for i in range(grid.nx)
-                              if not measured[j][i]],
-            "stitch_offsets": [round(o, 4) for o, _n in offsets],
-        }
         gcmd.respond_info(
             "KRAP: mesh stitched from %d scans (level offset %s), %d"
             " points filled by slope; saved as '%s'"
@@ -3104,10 +3079,6 @@ class KRAP:
         """krap_scan_speed.json (everything, matrices included) and
         krap_scan_speed.csv (one row per scan) in the KRAP folder.
         Returns the file names written."""
-        import json
-        folder = self.data_dir
-        if not folder:
-            return []
         rows = []
         for sc in data["scans"]:
             st = dict(sc.get("vs_ref") or sc.get("vs_ref_a") or {})
@@ -3123,31 +3094,9 @@ class KRAP:
                 if (k.endswith("_start") or k.endswith("_end")) and \
                         k not in temp_cols:
                     temp_cols.append(k)
-        head = [h for h, _k in self.SPEED_CSV] + temp_cols
-        keys = [k for _h, k in self.SPEED_CSV] + temp_cols
-
-        def cell(v):
-            if v is None:
-                return ""
-            if isinstance(v, bool):
-                return "pass" if v else "FAIL"
-            if isinstance(v, float):
-                return "%.6g" % v
-            return str(v)
-        csv = ",".join(head) + "\n" + "".join(
-            ",".join(cell(r.get(k)) for k in keys) + "\n" for r in rows)
-        written = []
-        for name, body in (("krap_scan_speed.json", json.dumps(data)),
-                           ("krap_scan_speed.csv", csv)):
-            path = os.path.join(folder, name)
-            try:
-                with open(path + ".tmp", "w") as f:
-                    f.write(body)
-                os.replace(path + ".tmp", path)
-                written.append(name)
-            except (IOError, OSError):
-                logging.exception("KRAP: could not write %s", name)
-        return written
+        return self._write_test_files("krap_scan_speed", data, rows,
+                                      list(self.SPEED_CSV) + temp_cols,
+                                      bools=("pass", "FAIL"))
 
     def _test_area(self, gcmd, bm, inset=0.):
         """The scan test area: up to WIDTH x HEIGHT (200 x 120) in the middle
@@ -3226,20 +3175,23 @@ class KRAP:
         log_scans.append(entry)
         return m, secs
 
-    def _speed_profiles(self, bm):
+    def _test_profiles(self, bm, prefix):
         st = bm.get_status(self.reactor.monotonic())
         return sorted(n for n in (st.get("profiles") or {})
-                      if n.startswith("krap_speed_"))
+                      if n.startswith(prefix))
 
-    def cmd_KRAP_SCAN_SPEED_TEST(self, gcmd):
-        if gcmd.get_int("CLEAR", 0):
-            bm = self.printer.lookup_object("bed_mesh")
-            names = self._speed_profiles(bm)
-            for n in names:
-                self.gcode.run_script_from_command(
-                    "BED_MESH_PROFILE REMOVE=%s" % n)
-            gcmd.respond_info("KRAP: removed %d speed test meshes" % len(names))
-            return
+    def _clear_profiles(self, bm, prefix):
+        """Remove the saved meshes named prefix*; returns how many."""
+        names = self._test_profiles(bm, prefix)
+        for n in names:
+            self.gcode.run_script_from_command("BED_MESH_PROFILE REMOVE=%s"
+                                               % n)
+        return len(names)
+
+    def _test_setup(self, gcmd, bm, inset=0.):
+        """What every scan test needs: a scanning probe, homed axes, the
+        test area and the base scan command for it, a comparison against a
+        reference, and the mesh loaded now (to put back afterwards)."""
         backend = self._scan_backend()
         if backend is None:
             raise gcmd.error("KRAP: no scanning probe found (needs Beacon in"
@@ -3248,9 +3200,51 @@ class KRAP:
         st = th.get_status(self.reactor.monotonic())
         if any(a not in st["homed_axes"] for a in "xyz"):
             raise gcmd.error("KRAP: home all axes first")
+        area, rows, cols, along_y = self._test_area(gcmd, bm, inset)
+        count = (rows, cols) if along_y else (cols, rows)
+        gdx = (area.x1 - area.x0) / (count[0] - 1)
+        gdy = (area.y1 - area.y0) / (count[1] - 1)
+
+        def stats(m, ref, ay=along_y):
+            if m is None or len(m) != len(ref) or \
+                    any(len(a) != len(b) for a, b in zip(m, ref)):
+                return None
+            return self._diff_stats(m, ref, gdx, gdy, ay)
+        return {
+            "backend": backend, "vmax": st["max_velocity"],
+            "accel": st["max_accel"], "area": area, "rows": rows,
+            "cols": cols, "along_y": along_y, "count": count,
+            "gdx": gdx, "gdy": gdy, "stats": stats,
+            "base": "%s MESH_MIN=%.3f,%.3f MESH_MAX=%.3f,%.3f"
+                    " PROBE_COUNT=%d,%d" % (
+                        self.mesh_base, area.x0, area.y0, area.x1, area.y1,
+                        count[0], count[1]),
+            "prev": bm.get_status(self.reactor.monotonic()).get(
+                "profile_name")}
+
+    def _restore_mesh(self, prev, prefix):
+        """Load the mesh that was active before a test, unless it was one of
+        the test's own (then leave none loaded)."""
+        try:
+            if prev and not prev.startswith(prefix):
+                self.gcode.run_script_from_command(
+                    "BED_MESH_PROFILE LOAD=%s" % prev)
+            else:
+                self.gcode.run_script_from_command("BED_MESH_CLEAR")
+        except Exception:
+            logging.exception("KRAP: could not restore the mesh")
+
+    def cmd_KRAP_SCAN_SPEED_TEST(self, gcmd):
         bm = self.printer.lookup_object("bed_mesh")
-        vmax, accel = st["max_velocity"], st["max_accel"]
-        area, rows, cols, along_y = self._test_area(gcmd, bm)
+        if gcmd.get_int("CLEAR", 0):
+            gcmd.respond_info("KRAP: removed %d speed test meshes"
+                              % self._clear_profiles(bm, "krap_speed_"))
+            return
+        T = self._test_setup(gcmd, bm)
+        backend, vmax, accel = T["backend"], T["vmax"], T["accel"]
+        area, rows, cols, along_y = (T["area"], T["rows"], T["cols"],
+                                     T["along_y"])
+        count, stats, prev = T["count"], T["stats"], T["prev"]
         ref_speed = gcmd.get_float("REF_SPEED", 20., above=0.)
         tol = gcmd.get_float("TOLERANCE", 0.010, above=0.)
         max_dev = gcmd.get_float("MAX_DEVIATION", 0.025, above=0.)
@@ -3266,34 +3260,20 @@ class KRAP:
         if not speeds:
             raise gcmd.error("KRAP: no test speeds at or below max_velocity"
                              " %.0f" % vmax)
-        prev = bm.get_status(self.reactor.monotonic()).get("profile_name")
-        count = (rows, cols) if along_y else (cols, rows)
-        base = "%s MESH_MIN=%.3f,%.3f MESH_MAX=%.3f,%.3f PROBE_COUNT=%d,%d" % (
-            self.mesh_base, area.x0, area.y0, area.x1, area.y1,
-            count[0], count[1])
         row_len = (area.y1 - area.y0) if along_y else (area.x1 - area.x0)
         # each scan is kept as its own mesh profile to compare heightmaps;
         # meshes from an earlier test are replaced
-        for n in self._speed_profiles(bm):
-            self.gcode.run_script_from_command("BED_MESH_PROFILE REMOVE=%s" % n)
+        self._clear_profiles(bm, "krap_speed_")
 
         log_scans = []
 
         def scan(speed, name):
-            return self._test_scan(base, backend, speed, name, log_scans)
+            return self._test_scan(T["base"], backend, speed, name, log_scans)
 
         gcmd.respond_info(
             "KRAP scan speed test (%s): %s, %d x %d points, %d speeds after"
             " two reference scans at %.0f mm/s" % (
                 backend, area.fmt(), cols, rows, len(speeds), ref_speed))
-        gdx = (area.x1 - area.x0) / (count[0] - 1)
-        gdy = (area.y1 - area.y0) / (count[1] - 1)
-
-        def stats(m, ref):
-            if len(m) != len(ref) or any(len(a) != len(b)
-                                         for a, b in zip(m, ref)):
-                return None
-            return self._diff_stats(m, ref, gdx, gdy, along_y)
         results = []
         drift = None
         limit = tol
@@ -3330,13 +3310,9 @@ class KRAP:
                 if dg:
                     log_scans[-1]["vs_ref"] = dg
                 log_scans[-1]["pass"] = ok
-                gcmd.respond_info(
-                    "  %5.0f mm/s  %s  %s%s" % (
-                        v, "pass" if ok else "FAIL",
-                        "avg %.4f  max %.4f mm (%.1f%% of a %g mm layer)" % (
-                            dg["avg_flat"], dg["max_flat"],
-                            100. * dg["max_flat"] / layer, layer)
-                        if dg else "incomplete mesh", note))
+                gcmd.respond_info(self._result_line(
+                    "%5.0f mm/s  %s " % (v, "pass" if ok else "FAIL"), dg,
+                    layer, width=0) + note)
             if gcmd.get_int("DRIFT_CHECK", 1):
                 # the same slow scan again: any difference is drift over the
                 # test, not speed
@@ -3345,14 +3321,7 @@ class KRAP:
                 if drift:
                     log_scans[-1]["vs_ref_a"] = drift
         finally:
-            try:
-                if prev and not prev.startswith("krap_speed_"):
-                    self.gcode.run_script_from_command(
-                        "BED_MESH_PROFILE LOAD=%s" % prev)
-                else:
-                    self.gcode.run_script_from_command("BED_MESH_CLEAR")
-            except Exception:
-                logging.exception("KRAP: could not restore the mesh")
+            self._restore_mesh(prev, "krap_speed_")
         best = None
         for v, dg, secs, ok, note in results:
             if not ok:
@@ -3439,11 +3408,6 @@ class KRAP:
                 return float(v)
         return 100.
 
-    def _test_profiles(self, bm, prefix="krap_test_"):
-        st = bm.get_status(self.reactor.monotonic())
-        return sorted(n for n in (st.get("profiles") or {})
-                      if n.startswith(prefix))
-
     @staticmethod
     def _avg_matrix(ms):
         return [[sum(vals) / len(vals) for vals in zip(*rows)]
@@ -3462,60 +3426,44 @@ class KRAP:
             for i in range(nx):
                 rows.append(((ref[j][i] - mean), 1., i * dx - cx,
                              j * dy - cy, m[j][i] - ref[j][i]))
-        # normal equations, 4 unknowns: g, c, bx, by
+        # least squares through the normal equations; 4 unknowns: g, c, bx, by
         n = 4
-        A = [[0.] * n for _ in range(n)]
-        b = [0.] * n
-        for r in rows:
-            for p in range(n):
-                b[p] += r[p] * r[4]
-                for q in range(n):
-                    A[p][q] += r[p] * r[q]
-        # gaussian elimination
-        for c in range(n):
-            piv = max(range(c, n), key=lambda k: abs(A[k][c]))
-            A[c], A[piv] = A[piv], A[c]
-            b[c], b[piv] = b[piv], b[c]
-            if abs(A[c][c]) < 1e-15:
-                return None
-            for k in range(c + 1, n):
-                f = A[k][c] / A[c][c]
-                for q in range(c, n):
-                    A[k][q] -= f * A[c][q]
-                b[k] -= f * b[c]
-        x = [0.] * n
-        for c in range(n - 1, -1, -1):
-            x[c] = (b[c] - sum(A[c][q] * x[q] for q in range(c + 1, n))) \
-                / A[c][c]
+        A = [[sum(r[p] * r[q] for r in rows) for q in range(n)]
+             for p in range(n)]
+        b = [sum(r[p] * r[4] for r in rows) for p in range(n)]
+        try:
+            x = _solve(A, b, eps=1e-15)
+        except ZeroDivisionError:
+            return None                  # no shape to fit (flat, or a plane)
         left = [r[4] - sum(x[p] * r[p] for p in range(n)) for r in rows]
         shape = [r[0] for r in rows]
         return (x[0], math.sqrt(sum(v * v for v in left) / len(left)),
                 max(abs(v) for v in left), max(shape) - min(shape))
 
-    def _write_test_files(self, stem, data, rows, cols):
-        """<stem>.json (everything) and <stem>.csv (rows x cols)."""
+    def _write_test_files(self, stem, data, rows, cols, bools=("yes", "no")):
+        """<stem>.json (everything) and <stem>.csv (rows x cols) in the KRAP
+        folder; returns the names written. A column is a key, or a
+        (heading, key) pair; bools: how true and false read in the CSV."""
         import json
         if not self.data_dir:
             return []
+        cols = [c if isinstance(c, tuple) else (c, c) for c in cols]
 
         def cell(v):
             if v is None:
                 return ""
             if isinstance(v, bool):
-                return "yes" if v else "no"
+                return bools[0] if v else bools[1]
             if isinstance(v, float):
                 return "%.6g" % v
             return str(v).replace(",", ";")
-        csv = ",".join(cols) + "\n" + "".join(
-            ",".join(cell(r.get(c)) for c in cols) + "\n" for r in rows)
+        csv = ",".join(h for h, _k in cols) + "\n" + "".join(
+            ",".join(cell(r.get(k)) for _h, k in cols) + "\n" for r in rows)
         written = []
         for name, body in ((stem + ".json", json.dumps(data)),
                            (stem + ".csv", csv)):
-            path = os.path.join(self.data_dir, name)
             try:
-                with open(path + ".tmp", "w") as f:
-                    f.write(body)
-                os.replace(path + ".tmp", path)
+                write_file(os.path.join(self.data_dir, name), body)
                 written.append(name)
             except (IOError, OSError):
                 logging.exception("KRAP: could not write %s", name)
@@ -3544,62 +3492,37 @@ class KRAP:
     def cmd_KRAP_SCAN_TEST(self, gcmd):
         bm = self.printer.lookup_object("bed_mesh")
         if gcmd.get_int("CLEAR", 0):
-            names = self._test_profiles(bm)
-            for n in names:
-                self.gcode.run_script_from_command(
-                    "BED_MESH_PROFILE REMOVE=%s" % n)
             gcmd.respond_info("KRAP: removed %d scan test meshes"
-                              % len(names))
+                              % self._clear_profiles(bm, "krap_test_"))
             return
         test = gcmd.get("TEST", "").lower()
         if test not in ("direction", "overlap", "height"):
             raise gcmd.error("KRAP: TEST=direction, overlap or height"
                              " (KRAP_MESH_DENSITY works out how many points"
                              " a mesh needs)")
-        backend = self._scan_backend()
-        if backend is None:
-            raise gcmd.error("KRAP: no scanning probe found (needs Beacon in"
-                             " proximity mode, or a probe with rapid_scan)")
+        # scanning the other way swings past the area's ends in the other
+        # axis too: keep some room
+        T = self._test_setup(gcmd, bm,
+                             inset=10. if test == "direction" else 0.)
+        backend, vmax, area = T["backend"], T["vmax"], T["area"]
+        rows, cols, count = T["rows"], T["cols"], T["count"]
+        base, gdx, gdy = T["base"], T["gdx"], T["gdy"]
+        stats, prev = T["stats"], T["prev"]
         helper = self._beacon_helper() if backend == "beacon" else None
         if test == "direction" and helper is None:
             raise gcmd.error("KRAP: the direction test needs Beacon (other"
                              " probes only scan along X)")
-        th = self.printer.lookup_object("toolhead")
-        st = th.get_status(self.reactor.monotonic())
-        if any(a not in st["homed_axes"] for a in "xyz"):
-            raise gcmd.error("KRAP: home all axes first")
-        vmax = st["max_velocity"]
-        # scanning the other way swings past the area's ends in the other
-        # axis too: keep some room
-        area, rows, cols, along_y = self._test_area(
-            gcmd, bm, inset=10. if test == "direction" else 0.)
-        count = (rows, cols) if along_y else (cols, rows)
-        base = "%s MESH_MIN=%.3f,%.3f MESH_MAX=%.3f,%.3f PROBE_COUNT=%d,%d" % (
-            self.mesh_base, area.x0, area.y0, area.x1, area.y1,
-            count[0], count[1])
-        gdx = (area.x1 - area.x0) / (count[0] - 1)
-        gdy = (area.y1 - area.y0) / (count[1] - 1)
         layer = gcmd.get_float("LAYER_HEIGHT", 0.2, above=0.)
         ref_speed = gcmd.get_float("REF_SPEED", 20., above=0.)
         speed = min(gcmd.get_float("SPEED", self._mesh_speed(bm), above=0.),
                     vmax)
-        prev = bm.get_status(self.reactor.monotonic()).get("profile_name")
         tag = {"direction": "dir", "overlap": "ovl", "height": "hgt"}[test]
-        for n in self._test_profiles(bm, "krap_test_%s_" % tag):
-            self.gcode.run_script_from_command("BED_MESH_PROFILE REMOVE=%s"
-                                               % n)
+        self._clear_profiles(bm, "krap_test_%s_" % tag)
         log_scans, rows_out, notes = [], [], []
 
-        def scan(v, name, runs=1, ay=along_y):
-            m, secs = self._test_scan(base, backend, v, "krap_test_%s_%s"
-                                      % (tag, name), log_scans, runs=runs)
-            return m, secs
-
-        def stats(m, ref, ay=along_y):
-            if m is None or len(m) != len(ref) or \
-                    any(len(a) != len(b) for a, b in zip(m, ref)):
-                return None
-            return self._diff_stats(m, ref, gdx, gdy, ay)
+        def scan(v, name, runs=1):
+            return self._test_scan(base, backend, v, "krap_test_%s_%s"
+                                   % (tag, name), log_scans, runs=runs)
 
         def refs():
             r1, _t = scan(ref_speed, "ref_a")
@@ -3742,12 +3665,9 @@ class KRAP:
                             return scan(hspeed, name)
                         finally:
                             beacon.trigger_distance = old
-                    nonlocal_base = base
-                    m_, s_ = self._test_scan(
-                        nonlocal_base + " HORIZONTAL_MOVE_Z=%.3f" % z,
-                        backend, hspeed, "krap_test_%s_%s" % (tag, name),
-                        log_scans)
-                    return m_, s_
+                    return self._test_scan(
+                        base + " HORIZONTAL_MOVE_Z=%.3f" % z, backend, hspeed,
+                        "krap_test_%s_%s" % (tag, name), log_scans)
                 h1, _s = at(now, "%03d_a" % round(now * 100))
                 others = {}
                 for z in ok:
@@ -3781,14 +3701,7 @@ class KRAP:
                         hspeed, now, noise, shape[3] if shape else 0.,
                         (shape[3] if shape else 0.) / 100.))
         finally:
-            try:
-                if prev and not prev.startswith("krap_"):
-                    self.gcode.run_script_from_command(
-                        "BED_MESH_PROFILE LOAD=%s" % prev)
-                else:
-                    self.gcode.run_script_from_command("BED_MESH_CLEAR")
-            except Exception:
-                logging.exception("KRAP: could not restore the mesh")
+            self._restore_mesh(prev, "krap_")
         for n in notes:
             gcmd.respond_info("  " + n)
         cols_csv = ["label", "seconds", "avg", "max", "rms", "ends", "middle",
@@ -4026,10 +3939,7 @@ class KRAP:
             if old not in files and os.path.exists(path):
                 os.remove(path)
         for name, data in files.items():
-            path = os.path.join(folder, name)
-            with open(path + ".tmp", "wb") as f:
-                f.write(data)
-            os.replace(path + ".tmp", path)
+            write_file(os.path.join(folder, name), data)
         bed = "%.0f x %.0f, origin %.0f,%.0f" % (
             m.bed.x1 - m.bed.x0, m.bed.y1 - m.bed.y0,
             0.0 - m.bed.x0 + 0.0, 0.0 - m.bed.y0 + 0.0)
@@ -4217,10 +4127,12 @@ class KRAP:
 
     def cmd_KRAP_CALC(self, gcmd):
         self._refresh_plan()
+        p = self._plan_parts
+        if p is None:
+            raise gcmd.error("KRAP: planning failed: %s (see klippy.log)"
+                             % self.plan.get("error"))
         m, zones = self.machine, self._zone_list()
-        reach = self.planner.probe_reach()
-        mesh, _ = self.planner.plan_mesh(zones)
-        qgl = self.planner.plan_qgl(zones)
+        reach, mesh, qgl = p["reach"], p["mesh"], p["qgl"]
         out = [
             "KRAP plan",
             "  travel %s | bed %s" % (m.travel.fmt(), m.bed.fmt()),
@@ -4235,10 +4147,8 @@ class KRAP:
         else:
             out.append("  full mesh (KRAP_MESH): %s, %.0f%% of reachable"
                        % (mesh.fmt(), 100. * mesh.area() / reach.area()))
-        cont = (self._plan_continuous(zones)
-                if self.full_mesh == "continuous" else None)
-        if cont and any(not c for row in cont[3] for c in row):
-            grid, rows, path, reached = cont
+        if p["continuous"]:
+            grid, rows, path, reached = p["continuous"]
             n = sum(1 for row in reached for c in row if c)
             out.append("  full BED_MESH_CALIBRATE: one continuous scan, %d rows"
                        " (%s points wide), %d of %d points measured, %d filled"
@@ -4247,18 +4157,16 @@ class KRAP:
                        % (len({r[0] for r in rows}), "/".join(str(w) for w in sorted(
                            {i1 - i0 + 1 for _j, i0, i1 in rows})), n,
                           grid.nx * grid.ny, grid.nx * grid.ny - n))
-        elif self.full_mesh in ("continuous", "multi"):
-            planned = self._plan_multi(zones)
-            if planned and len(planned[1]) > 1:
-                grid, scans, covered = planned
-                n = sum(1 for row in covered for c in row if c)
-                out.append("  full BED_MESH_CALIBRATE: %d scans, %d of %d"
-                           " points measured, %d filled by slope"
-                           % (len(scans), n, grid.nx * grid.ny,
-                              grid.nx * grid.ny - n))
-                for ix in scans:
-                    out.append("    scan %s" % grid.rect_of(ix).fmt())
-        home, res = self.planner.centres(self._all_zones())
+        elif p["multi"]:
+            grid, scans, covered = p["multi"]
+            n = sum(1 for row in covered for c in row if c)
+            out.append("  full BED_MESH_CALIBRATE: %d scans, %d of %d"
+                       " points measured, %d filled by slope"
+                       % (len(scans), n, grid.nx * grid.ny,
+                          grid.nx * grid.ny - n))
+            for ix in scans:
+                out.append("    scan %s" % grid.rect_of(ix).fmt())
+        home, res = p["home"], p["res"]
         bed_c = ((m.bed.x0 + m.bed.x1) / 2., (m.bed.y0 + m.bed.y1) / 2.)
         if home:
             out.append("  Z home (home_xy_position, zero_reference_position):"
