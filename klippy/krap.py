@@ -2345,19 +2345,28 @@ class KRAP:
                            count=(1, 2))
         return None if v is None else (v[0], v[-1])
 
-    def _plan_multi(self, zones, counts=None):
-        """(grid, scans, covered) for a full mesh, or None."""
+    def _mesh_grid(self, counts=None, spacing_wins=True):
+        """The full-mesh grid over the reachable bed, or None. Points:
+        counts (PROBE_COUNT) or [bed_mesh] probe_count; mesh_spacing, when
+        set, replaces them unless spacing_wins is False and counts were
+        given."""
         if self.mesh_cfg is None:
             return None
         region = self.planner.probe_reach().intersect(self.mesh_cfg["rect"])
         if not region.valid(1.0):
             return None
-        counts = counts or self.mesh_cfg["count"]
-        if self.mesh_spacing:
+        if self.mesh_spacing and (spacing_wins or not counts):
             counts = tuple(max(3, int(round(span / sp)) + 1) for span, sp in
                            ((region.x1 - region.x0, self.mesh_spacing[0]),
                             (region.y1 - region.y0, self.mesh_spacing[1])))
-        grid = Grid(region, counts[0], counts[1])
+        counts = counts or self.mesh_cfg["count"]
+        return Grid(region, counts[0], counts[1])
+
+    def _plan_multi(self, zones, counts=None, spacing_wins=True):
+        """(grid, scans, covered) for a stitched full mesh, or None."""
+        grid = self._mesh_grid(counts, spacing_wins)
+        if grid is None:
+            return None
         scans, covered = plan_cover(grid, self.planner.mesh_obstacles(zones),
                                     self.max_scans)
         return grid, scans, covered
@@ -2369,10 +2378,9 @@ class KRAP:
         path: nozzle XY points for Beacon to fly."""
         if self.machine.direction != "x":
             return None
-        planned = self._plan_multi(zones, counts)
-        if planned is None:
+        grid = self._mesh_grid(counts)
+        if grid is None:
             return None
-        grid = planned[0]
         obstacles = self.planner.mesh_obstacles(zones)
 
         def seg_clear(x0, x1, y):
@@ -2830,10 +2838,9 @@ class KRAP:
                 return False
             if not rapid_scan_probe_ok(name):
                 return False
-        planned = self._plan_multi(zones, self._mesh_counts(gcmd))
-        if planned is None:
+        grid = self._mesh_grid(self._mesh_counts(gcmd))
+        if grid is None:
             return False
-        grid = planned[0]
         # dry run on the grid bed_mesh will generate
         pts = [(x, y) for y in grid.ys for x in grid.xs]
         plan = self.plan_rapid(pts, None, zones)
@@ -3058,13 +3065,9 @@ class KRAP:
         bm = self._mesh_target()
         if bm is None or self.mesh_cfg is None:
             return False
-        counts = self._mesh_counts(gcmd)
-        if counts is not None and self.mesh_spacing:
-            saved, self.mesh_spacing = self.mesh_spacing, None
-            planned = self._plan_multi(zones, counts)
-            self.mesh_spacing = saved
-        else:
-            planned = self._plan_multi(zones, counts)
+        # an explicit PROBE_COUNT beats mesh_spacing here
+        planned = self._plan_multi(zones, self._mesh_counts(gcmd),
+                                   spacing_wins=False)
         if planned is None:
             return False
         grid, scans, covered = planned
