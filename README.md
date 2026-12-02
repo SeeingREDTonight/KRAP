@@ -43,7 +43,8 @@ You describe each obstacle (a motor mount, a bed clip, a doorframe-sized nozzle 
 
 - Klipper or Kalico, recent enough to have `[bed_mesh]` `ADAPTIVE` support.
 - Moonraker and Mainsail for the KRAP page (optional; the Klipper side works without them).
-- Any probe. The single-pass mesh that squeezes between obstacles needs a scanning probe: Beacon, or a probe that uses Klipper/Kalico's own `rapid_scan` mesh method. Other probes get a mesh stitched together from several smaller ones.
+- Any probe. The single-pass mesh that squeezes between obstacles needs a scanning probe: Beacon, eddy-ng, or a probe that uses Klipper/Kalico's own `rapid_scan` mesh method. Other probes get a mesh stitched together from several smaller ones.
+- eddy-ng on mainline Klipper: the one-pass scan needs eddy-ng's own `bed_mesh.py` patch (its `install.sh` makes it). Without the patch, when a rapid scan is requested and a zone is in the way, KRAP meshes around the zones without the one-pass scan (stitched from several scans, or the largest clear area when only one scan fits) and says so once.
 - Tested on CoreXY with a quad gantry (Sovol SV08). Red zones themselves work on any kinematics.
 
 ## Install
@@ -391,7 +392,7 @@ With `override_bed_mesh: True` (the default), **every** `BED_MESH_CALIBRATE` goe
 
 ### Full-bed modes (`full_mesh`)
 
-- **`continuous`** (default, scanning probes): one scan of the whole bed. Rows near the obstacles get shorter to squeeze between them, and the few points the probe can't reach are filled from the slope of their measured neighbours. Works with Beacon's own scan, and with probes using the `rapid_scan` mesh method on Klipper or Kalico.
+- **`continuous`** (default, scanning probes): one scan of the whole bed. Rows near the obstacles get shorter to squeeze between them, and the few points the probe can't reach are filled from the slope of their measured neighbours. Works with Beacon's own scan, and with probes using the `rapid_scan` mesh method on Klipper or Kalico, including eddy-ng (on mainline Klipper, with eddy-ng's `bed_mesh.py` patch installed).
 - **`multi`**: several rectangular meshes, each clear of the zones, stitched into one, then the gaps are filled the same way. Used automatically for probes that can't do a continuous scan.
 - **`single`**: one plain rectangle, the largest the probe can reach without entering a zone. No filling.
 
@@ -659,6 +660,7 @@ This removes the links, the git excludes and the sidebar entry. It deliberately 
 - **"Can not update MCU … as it is shutdown" after a restart**: the MCU was already in shutdown when Klipper restarted. Send `FIRMWARE_RESTART`.
 - **A move I expected to work is refused**: `KRAP_TEST` with the move's start and end shows which zone it hits. Remember that `margin` makes every zone bigger, and moves are checked along their whole path, not just the end point.
 - **The mesh is several scans instead of one continuous scan**: continuous needs Beacon's own proximity scan (not `PROBE_METHOD=contact`), or `METHOD=rapid_scan` on a probe that supports it. Anything else falls back to stitched scans. Check `full_mesh` in `[krap]` too.
+- **"KRAP: bed_mesh won't rapid-scan with … here, so KRAP meshes around the zones without it."**: `bed_mesh` wouldn't do a `rapid_scan` with that probe, so KRAP meshed around the zones without the one-pass scan: stitched from several scans, or the largest clear area when only one scan fits. It says this once per Klipper session. With eddy-ng on mainline Klipper the message adds a hint: run eddy-ng's `install.sh`, which patches `bed_mesh.py` to allow the scan. Either way the mesh is slower, but it stays out of the zones.
 - **The KRAP page isn't in the sidebar**: check `.theme/navi.json` in your config folder, then hard-refresh Mainsail (Ctrl+F5).
 
 ---
