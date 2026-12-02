@@ -76,7 +76,8 @@ for spec in "${TREES[@]}"; do
     read -r name url commit plugin_dir <<<"$spec"
     log="$DIR/logs/$name.log"
     set +e
-    ( set -e; setup_tree "$name" "$url" "$commit" "$plugin_dir" ) >"$log" 2>&1
+    ( set -e; setup_tree "$name" "$url" "$commit" "$plugin_dir" ) \
+        </dev/null >"$log" 2>&1
     rc=$?
     set -e
     if [ $rc = 0 ]; then

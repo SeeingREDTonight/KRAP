@@ -65,14 +65,22 @@ CASES = [
     # Kalico's min_home_dist re-home isn't reached here: mainline rejects
     # the option, and in batch mode every homing move runs its full length
     ("far_bound", "cases/far_bound.cfg", ["G28"], "pass"),
-    # the Z home's own drip move is refused, not a setup move
+    # the Z home's own drip move is refused, not a setup move: homing.py's
+    # homing_move puts this prefix on an error from its drip move
     ("z_low_zone", "cases/z_low_zone.cfg",
      ["G28", "G1 Z20 F600", "G1 X120 Y120 F6000", "G28 Z"],
-     ("fail", "move enters red zone 'clip'")),
+     ("fail", "Error during homing move: KRAP: move enters red zone"
+      " 'clip'")),
     ("foreign_sender", "cases/post.cfg", ["G28", "KRAP_TEST_FOREIGN_HOME"],
      "pass"),
+    # the fault at G28 (Y's cross axis X is known)
     ("fault", "cases/post.cfg",
      ["G28", "G1 X30 Y100 F6000", "KRAP_TEST_BREAK", "G28 Y"],
+     ("fail", "the homing check failed (test fault)")),
+    # the fault inside the home: refuse mode never sweeps a cold G28 at G28
+    # (X's cross axis is unknown, Y's homes earlier), so the first sweep is
+    # the backstop's, at X's home_rails_begin
+    ("fault_backstop", "cases/post.cfg", ["KRAP_TEST_BREAK", "G28"],
      ("fail", "the homing check failed (test fault)")),
     # The check at G28: Y's home at X's known position, refused before
     # anything moves; a bare G28 homes X first, so Y is left to the backstop.

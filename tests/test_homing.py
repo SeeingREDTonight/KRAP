@@ -144,6 +144,39 @@ def test_home_rails_begin_clears_a_stale_axis():                   # chat P2
     p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[2]])  # a Z home
     assert k._xy_home_axis is None
 
+def test_kinematics_check_still_runs_during_an_exempt_pass():
+    k, p, th = homed_krap([box("mid", x=(70, 110), y=(200, None))], (30, 230, 5))
+    kin = th.get_kinematics()
+    fakes.simulate_home(p, kin.rails[0])        # both passes cross 'mid' from their forced starts
+    passes = [(m.start_pos[0], m.end_pos[0]) for m in kin.checked if m.end_pos[0] == 0.0]
+    assert passes == [(375.0, 0.0), (120.0, 0.0)]
+
+class NamedRail(fakes.FakeRail):
+    """A FakeRail whose get_name() is given, not stepper_<axis>."""
+    def __init__(self, name, *args, **kw):
+        fakes.FakeRail.__init__(self, *args, **kw)
+        self.name = name
+
+    def get_name(self):
+        return self.name
+
+def test_rails_not_named_stepper_x_and_y_turn_homing_checks_off():
+    rails = fakes.default_rails()
+    rails[0] = NamedRail("stepper_a", "x", 0., 0., 250., 60., False)
+    rails[1] = NamedRail("stepper_b", "y", 250., 0., 250., 10., True)
+    held = {}
+
+    def before_ready(p):
+        held["base"] = BaseG28(p)
+        p.lookup_object("gcode").register_command("G28", held["base"])
+    k, p = fakes.make_krap(fakes.BASE_INI, zones=[POST], rails=rails, before_ready=before_ready)
+    th = p.lookup_object("toolhead"); th.position[:3] = [100, 100, 5]; th.get_kinematics().homed = set("xyz")
+    assert k._homing_supported is False and "drip_move" not in vars(th)
+    p.send_event("homing:home_rails_begin", None, [rails[1]])      # backstop: nothing
+    assert k._xy_home_axis is None
+    p.lookup_object("gcode").run_script_from_command("G28 Y")      # G28 check: nothing
+    assert len(held["base"].calls) == 1
+
 # ---- the check at G28 ------------------------------------------------------
 SensorlessInfo = collections.namedtuple(
     "SensorlessInfo", fakes.HomingInfoKalico._fields + ("use_sensorless_homing",))
@@ -231,6 +264,7 @@ def test_bare_g28_on_homed_printer_is_left_to_the_backstop():   # chat F1
 def test_no_zones_no_wrapper():
     k, p, th, base = g28_krap([], (98, 100, 5))
     assert p.lookup_object("gcode").ready_gcode_handlers["G28"] is base
+    assert "drip_move" not in vars(th)
 
 def test_wraps_renamed_command_of_g28_macro():
     macro = types.SimpleNamespace(alias="G28", rename_existing="G28.1")
