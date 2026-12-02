@@ -334,7 +334,8 @@ Everything lives in `krap/krap.cfg`. Every `[krap]` option is optional.
 #probe_offset: 0,29.5     # default: read from your probe section
 #mesh_direction: x        # default: [beacon] mesh_main_direction
 #mesh_overscan: 1         # default: [beacon] mesh_overscan
-#mesh_spacing: 5.2,3.9    # mm between points; default: from probe_count
+#mesh_spacing: 5.2,3.9    # mm between points; default: from probe_count.
+                          #   PROBE_COUNT= on the command still wins
 #adaptive_margin: 5       # KRAP_MESH ADAPTIVE=1 margin around objects
 
 [krap_redzone front_left]
