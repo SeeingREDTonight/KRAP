@@ -323,15 +323,18 @@ class Planner:
                     min(m.bed.x1 - i, m.travel.x1 + xo),
                     min(m.bed.y1 - i, m.travel.y1 + yo))
 
-    def safe_point(self, zones, target, probe_on_bed=True):
+    def safe_point(self, zones, target, probe_on_bed=True, also=None):
         """target (nozzle X, Y) if it's safe, else the nearest safe point:
-        nozzle inside travel and outside every zone, and (probe_on_bed) the
-        probe over the bed so it can home there. None if nowhere fits."""
+        nozzle inside travel and outside every zone, (probe_on_bed) the
+        probe over the bed so it can home there, and also(x, y) if given.
+        None if nowhere fits."""
         reach = self.probe_reach()
         xo, yo = self.m.offset
 
         def ok(x, y):
             if not self.nozzle_ok(zones, (x, y)):
+                return False
+            if also is not None and not also(x, y):
                 return False
             if probe_on_bed:
                 px, py = x + xo, y + yo
@@ -365,15 +368,36 @@ class Planner:
                 return (round(x, 2), round(y, 2))
         return None
 
-    def centres(self, zones):
-        """(home point, resonance point): the bed centre for Z homing (the
-        probe homes there) and the travel centre for resonance testing,
-        each moved to the nearest safe spot if needed."""
+    def home_point(self, zones):
+        """Z homing: (probe spot, nozzle spot), or None. The probe spot is
+        where Z gets measured, on the bed centre if it can be: what
+        [beacon] home_xy_position and [bed_mesh] zero_reference_position
+        mean. The nozzle spot is the probe spot less the probe offset: what
+        [safe_z_home] home_xy_position means, and where Beacon puts the
+        nozzle for proximity homing. With a Beacon the nozzle must also be
+        safe over the probe spot itself, where contact homing puts it."""
         m = self.m
+        xo, yo = m.offset
         bed_c = ((m.bed.x0 + m.bed.x1) / 2., (m.bed.y0 + m.bed.y1) / 2.)
+        beacon = "beacon" in (getattr(m, "offset_src", "") or "")
+
+        def over_spot(x, y):
+            return self.nozzle_ok(zones, (x + xo, y + yo))
+        n = self.safe_point(zones, (round(bed_c[0] - xo, 2),
+                                    round(bed_c[1] - yo, 2)), True,
+                            over_spot if beacon else None)
+        if n is None:
+            return None
+        return (round(n[0] + xo, 2), round(n[1] + yo, 2)), n
+
+    def centres(self, zones):
+        """(Z home, resonance point): home_point() and the travel centre
+        for resonance testing, each moved to the nearest safe spot if
+        needed."""
+        m = self.m
         trav_c = ((m.travel.x0 + m.travel.x1) / 2.,
                   (m.travel.y0 + m.travel.y1) / 2.)
-        return (self.safe_point(zones, bed_c, True),
+        return (self.home_point(zones),
                 self.safe_point(zones, trav_c, False))
 
     def mesh_obstacles(self, zones):
@@ -642,6 +666,71 @@ def slope_fill(matrix, measured):
     return filled
 
 
+SEAM_MIN_SHARED = 3     # fewer shared points than this: a weak seam
+SEAM_WARN_MM = 0.03    # shared points differing more than this: a weak seam
+FILL_POINTS = 20       # measured neighbours each filled point is fitted to
+FILL_CURVE_MM = 40.    # neighbours spread wider than this: fit a curve
+
+
+def surface_fill(matrix, measured, xs, ys):
+    """Fill unmeasured points from a surface fitted to their nearest
+    measured neighbours: a plane through the nearest FILL_POINTS, or a
+    quadratic when those are spread over more than FILL_CURVE_MM (a coarse
+    mesh, where a plane misses the bed's curve). Kept within the measured
+    range; a point whose neighbours can't fix a surface (all in one line)
+    is slope-filled instead. xs, ys: grid positions in mm. Returns the
+    number of points filled.
+
+    Chosen by hiding corner-shaped patches of a dense 51 x 71 mesh, also
+    thinned to 26 x 36 and 11 x 15, and filling them back: about half the
+    typical error of slope_fill; its worst case was a third of
+    slope_fill's on the dense mesh and about the same on the others."""
+    ny, nx = len(matrix), len(matrix[0])
+    good = [(i, j) for j in range(ny) for i in range(nx) if measured[j][i]]
+    todo = [(i, j) for j in range(ny) for i in range(nx)
+            if not measured[j][i]]
+    if not todo:
+        return 0
+    if len(good) < 6:
+        return slope_fill(matrix, measured)
+    vals = [matrix[j][i] for i, j in good]
+    lo, hi = min(vals), max(vals)
+    orig = [row[:] for row in matrix]
+    fallback = []
+    for i, j in todo:
+        x, y = xs[i], ys[j]
+        near = sorted(((xs[a] - x) ** 2 + (ys[b] - y) ** 2, a, b)
+                      for a, b in good)[:FILL_POINTS]
+        curve = len(near) >= 12 and near[-1][0] > FILL_CURVE_MM ** 2
+
+        def basis(a, b):
+            u, v = (xs[a] - x) / 100., (ys[b] - y) / 100.
+            return [1., u, v, u * u, v * v, u * v] if curve else [1., u, v]
+        n = 6 if curve else 3
+        AtA = [[0.] * n for _ in range(n)]
+        Atb = [0.] * n
+        for _d, a, b in near:
+            r = basis(a, b)
+            for p in range(n):
+                Atb[p] += r[p] * orig[b][a]
+                for q in range(n):
+                    AtA[p][q] += r[p] * r[q]
+        try:
+            c = _solve(AtA, Atb, 1e-9)
+        except Exception:
+            c = None
+        if c is None:
+            fallback.append((i, j))
+            continue
+        # the basis is centred on this point: the fit's value here is c[0]
+        matrix[j][i] = min(hi, max(lo, c[0]))
+    if fallback:
+        part = [[measured[j][i] or (i, j) not in fallback for i in range(nx)]
+                for j in range(ny)]
+        slope_fill(matrix, part)
+    return len(todo)
+
+
 # ---- QGL gantry corner learning -------------------------------------------
 def qgl_weights(pts, c):
     """Bilinear share of each Z drive (FL, RL, RR, FR) at each probe point
@@ -777,6 +866,49 @@ def trusted_fit(transitions, start):
     if res is None or max(res[1]) > 10.:
         return None
     return res
+
+
+def qgl_miss(transitions, c):
+    """How far the corners c mispredict each correction: per probe point,
+    the height change the model expects from the motor moves less the one
+    measured, with each pass's shared offset removed (mm)."""
+    out = []
+    for t in transitions:
+        W = qgl_weights(t["pts"], c)
+        e = [sum(W[k][i] * t["a"][i] for i in range(4)) - t["d"][k]
+             for k in range(4)]
+        m = sum(e) / 4.
+        out.extend(v - m for v in e)
+    return out
+
+
+def qgl_holdout(transitions, current, max_runs=30):
+    """Leave-one-run-out check of the corner fit: each run's corrections
+    are predicted by corners fitted without that run, and by the current
+    corners. Returns (runs checked, fitted miss RMS, current miss RMS,
+    corner spread across the fits [x_left, x_right, y_front, y_back]) in
+    mm, or None with too few runs. The newest max_runs runs are checked."""
+    runs = []
+    for t in transitions:
+        if t.get("run") not in runs:
+            runs.append(t.get("run"))
+    runs = runs[-max_runs:]
+    fit_e, cur_e, fits = [], [], []
+    for r in runs:
+        test = [t for t in transitions if t.get("run") == r]
+        train = [t for t in transitions if t.get("run") != r]
+        f = trusted_fit(train, current)
+        if f is None:
+            continue
+        fits.append(f[0])
+        fit_e += qgl_miss(test, f[0])
+        cur_e += qgl_miss(test, current)
+    if len(fits) < 3:
+        return None
+    rms = lambda v: (sum(x * x for x in v) / len(v)) ** .5
+    spread = [max(f[i] for f in fits) - min(f[i] for f in fits)
+              for i in range(4)]
+    return len(fits), rms(fit_e), rms(cur_e), spread
 
 
 def direction_offsets(transitions, c, min_move=1e-5):
@@ -959,31 +1091,45 @@ def bed_outline(boxes, bed):
 
     def is_free(i, j):
         return 0 <= i < nx and 0 <= j < ny and free[j][i]
-    # boundary edges of the free cells, free side on the left (CCW)
-    nxt = {}
+    # boundary edges of the free cells, free side on the left (CCW). A
+    # corner where two free pieces touch diagonally has two edges out: keep
+    # both, and leave it by the sharpest left turn so each piece closes on
+    # itself instead of crossing into the next through the zone between.
+    out = {}
     for j in range(ny):
         for i in range(nx):
             if not free[j][i]:
                 continue
             if not is_free(i, j - 1):
-                nxt[(i, j)] = (i + 1, j)
+                out.setdefault((i, j), []).append((i + 1, j))
             if not is_free(i + 1, j):
-                nxt[(i + 1, j)] = (i + 1, j + 1)
+                out.setdefault((i + 1, j), []).append((i + 1, j + 1))
             if not is_free(i, j + 1):
-                nxt[(i + 1, j + 1)] = (i, j + 1)
+                out.setdefault((i + 1, j + 1), []).append((i, j + 1))
             if not is_free(i - 1, j):
-                nxt[(i, j + 1)] = (i, j)
-    loops, seen = [], set()
-    for start in list(nxt):
-        if start in seen:
-            continue
-        loop, cur = [], start
-        while cur not in seen and cur in nxt:
-            seen.add(cur)
-            loop.append(cur)
-            cur = nxt[cur]
-        if len(loop) >= 4:
-            loops.append([(xs[i], ys[j]) for i, j in loop])
+                out.setdefault((i, j + 1), []).append((i, j))
+
+    def turn(a, b, c):
+        """Ranks the way on from b: left 0, straight 1, right 2."""
+        cr = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+        return 0 if cr > 0 else (1 if cr == 0 else 2)
+    loops, used = [], set()
+    for a0 in list(out):
+        for b0 in out[a0]:
+            if (a0, b0) in used:
+                continue
+            loop, prev, cur = [a0], a0, b0
+            used.add((a0, b0))
+            while cur != a0:
+                loop.append(cur)
+                ways = [n for n in out.get(cur, ()) if (cur, n) not in used]
+                if not ways:
+                    break
+                nxt = min(ways, key=lambda n: turn(prev, cur, n))
+                used.add((cur, nxt))
+                prev, cur = cur, nxt
+            if len(loop) >= 4:
+                loops.append([(xs[i], ys[j]) for i, j in loop])
 
     def area(pg):
         return sum(pg[k][0] * pg[k - 1][1] - pg[k - 1][0] * pg[k][1]
@@ -1009,6 +1155,16 @@ def bed_outline(boxes, bed):
         return c
     skipped = [n for n, r in rects
                if inside((r[0] + r[2]) / 2., (r[1] + r[3]) / 2., clean)]
+    # check before anything is written: no blocked cell inside the outline
+    # unless it belongs to a zone reported as a hole
+    holes = [r for n, r in rects if n in skipped]
+    for j in range(ny):
+        for i in range(nx):
+            cx, cy = (xs[i] + xs[i + 1]) / 2., (ys[j] + ys[j + 1]) / 2.
+            if not free[j][i] and inside(cx, cy, clean) and not any(
+                    r[0] < cx < r[2] and r[1] < cy < r[3] for r in holes):
+                raise ValueError("bed outline crosses a red zone near"
+                                 " %.1f, %.1f" % (cx, cy))
     return clean, skipped, len(outer)
 
 
@@ -1352,11 +1508,12 @@ class KRAP:
                     learned = [round(v, 2) for v in res[0]]
                     self.qgl_source = "fitted at startup"
         home, res = self.planner.centres(zones)
-        home_s = fmt_xy(*home) if home else None
+        probe_s = fmt_xy(*home[0]) if home else None
+        home_s = fmt_xy(*home[1]) if home else None
         values = {
             ("safe_z_home", "home_xy_position"): home_s,
-            ("beacon", "home_xy_position"): home_s,
-            ("bed_mesh", "zero_reference_position"): home_s,
+            ("beacon", "home_xy_position"): probe_s,
+            ("bed_mesh", "zero_reference_position"): probe_s,
             ("resonance_tester", "probe_points"):
                 ("%s, %s" % (fmt_xy(*res), _r(self.resonance_z))
                  if res else None),
@@ -1397,6 +1554,7 @@ class KRAP:
             published["qgl_points"] = values[("quad_gantry_level", "points")]
         if home_s:
             published["home_xy"] = home_s
+            published["home_probe_xy"] = probe_s
         if res:
             published["resonance_point"] = values[("resonance_tester",
                                                    "probe_points")]
@@ -1450,7 +1608,7 @@ class KRAP:
         self.gcode.register_command(
             name, cmd, desc=getattr(self.gcode, "gcode_help", {}).get(name))
 
-    # ---- slope-filled point masks (for the heightmap preview) -------------
+    # ---- filled point masks (for the heightmap preview) -------------
     LOOSE_FILES = ("krap_qgl.json", "krap_mesh.json", "krap_scan_speed.json",
                    "krap_scan_speed.csv", "krap_bed_shape.stl",
                    "krap_bed_model.stl", "krap_cad_keepout.stl",
@@ -1498,7 +1656,7 @@ class KRAP:
             return default
 
     def _remember_mask(self, bm, profile, measured):
-        """Record which points of a saved mesh profile were slope-filled
+        """Record which points of a saved mesh profile were filled in
         (measured None: none were), so the KRAP page can leave them out of
         its heightmap, and when and at what bed temperature it was made.
         The matrix sum identifies the mesh: if the profile is later
@@ -1884,8 +2042,8 @@ class KRAP:
             self.plan = {
                 "error": None,
                 "travel": m.travel.as_list(),
-                "home_xy": [round(home[0], 2), round(home[1], 2)]
-                if home else None,
+                "home_xy": list(home[1]) if home else None,
+                "home_probe_xy": list(home[0]) if home else None,
                 "resonance_xy": [round(res[0], 2), round(res[1], 2)]
                 if res else None,
                 "orca_volumes": orca_volumes(
@@ -2333,7 +2491,7 @@ class KRAP:
         """Slope-fill the points not measured, make the mesh active, save
         it as `profile` and note it for the KRAP page. gcmd: say so in the
         console. Returns how many points were filled."""
-        filled = slope_fill(matrix, measured)
+        filled = surface_fill(matrix, measured, xs, ys)
         try:
             mesh = cls(mp, profile)
         except TypeError:
@@ -2350,14 +2508,15 @@ class KRAP:
                               if not measured[j][i]]})
         self.last_mesh = record
         if gcmd is not None:
-            gcmd.respond_info("KRAP: %d points filled by slope; saved as '%s'"
+            gcmd.respond_info("KRAP: %d points filled from their measured"
+                              " neighbours; saved as '%s'"
                               % (filled, profile))
         return filled
 
     def _continuous_mesh(self, gcmd, zones):
         """Full mesh in one Beacon scan along a custom path. Beacon's own
         sampling, zero reference and matrix code do the work; KRAP swaps in
-        the path for this one call and slope-fills the points the path
+        the path for this one call and fills in the points the path
         can't reach. Returns False when that isn't possible here."""
         bm = self._mesh_target()
         if bm is None or not self._beacon_scan(gcmd):
@@ -2747,7 +2906,7 @@ class KRAP:
                 full = []
                 for i, (x, y) in enumerate(state["points"]):
                     r = got.get(i)
-                    # unreachable points: a placeholder, slope-filled later
+                    # unreachable points: a placeholder, filled in later
                     full.append(list(r) if r is not None
                                 else [x - xo, y - yo, med])
                 if state["zref"] is not None:
@@ -2944,14 +3103,19 @@ class KRAP:
                     template = (type(zm), dict(mp))
                 parts.append({(ix[0] + i, ix[2] + j): m[j][i]
                               for j in range(cnt[1]) for i in range(cnt[0])})
-            # stitch: level each later scan to what's already there
-            values, offsets = dict(parts[0]), []
+            # stitch: level each later scan to what's already there, and
+            # note how well the shared points agree after levelling
+            values, offsets, seams = dict(parts[0]), [], []
             for part in parts[1:]:
                 shared = [p for p in part if p in values]
                 off = 0.
                 if shared:
                     off = _median(values[p] - part[p] for p in shared)
                 offsets.append((off, len(shared)))
+                res = [abs(values[p] - part[p] - off) for p in shared]
+                seams.append({"shared": len(shared),
+                              "median": round(_median(res), 4) if res else None,
+                              "max": round(max(res), 4) if res else None})
                 for p, v in part.items():
                     v += off
                     values[p] = (values[p] + v) / 2. if p in values else v
@@ -2967,7 +3131,8 @@ class KRAP:
                 bm, cls, mp, matrix, measured, profile, grid.xs, grid.ys,
                 None, rect=region.as_list(),
                 scans=[grid.rect_of(ix).as_list() for ix in scans],
-                stitch_offsets=[round(o, 4) for o, _n in offsets])
+                stitch_offsets=[round(o, 4) for o, _n in offsets],
+                seams=seams)
         except Exception as e:
             if parts:
                 # put back the first (largest) scan so a usable mesh is active
@@ -2989,11 +3154,23 @@ class KRAP:
                 except Exception:
                     logging.exception("KRAP: could not remove %s", name)
         gcmd.respond_info(
-            "KRAP: mesh stitched from %d scans (level offset %s), %d"
-            " points filled by slope; saved as '%s'"
-            % (len(scans), ", ".join("%+.4f mm over %d shared pts" % o
-                                      for o in offsets) or "none",
-               filled, profile))
+            "KRAP: mesh stitched from %d scans, %d points filled from their"
+            " neighbours; saved as '%s'" % (len(scans), filled, profile))
+        for k, ((off, n), sm) in enumerate(zip(offsets, seams)):
+            if not n:
+                gcmd.respond_raw(
+                    "!! KRAP: scan %d shares no points with the others, so it"
+                    " couldn't be levelled to them: its height may be off by"
+                    " a step" % (k + 2))
+                continue
+            msg = ("KRAP: scan %d levelled %+.4f mm over %d shared points;"
+                   " they then differ by %.4f mm typically, %.4f at most"
+                   % (k + 2, off, n, sm["median"], sm["max"]))
+            if n < SEAM_MIN_SHARED or sm["max"] > SEAM_WARN_MM:
+                gcmd.respond_raw("!! " + msg + " (weak seam: check this"
+                                 " area of the mesh)")
+            else:
+                gcmd.respond_info(msg)
         return True
 
     def _passthrough(self, gcmd, base=None):
@@ -3225,7 +3402,7 @@ class KRAP:
         if "x" not in st["homed_axes"] or "y" not in st["homed_axes"]:
             raise gcmd.error("KRAP: home X and Y first")
         home, res = self.planner.centres(self._all_zones())
-        pt = home if target == "bed" else res
+        pt = (home[1] if home else None) if target == "bed" else res
         if pt is None:
             raise gcmd.error("KRAP: no safe spot for the %s centre" % target)
         speed = gcmd.get_float("SPEED", st["max_velocity"], above=0.)
@@ -4691,7 +4868,7 @@ class KRAP:
 
     def _saved_mesh(self, gcmd, bm, hint=""):
         """The saved profile PROFILE= (default: the loaded one): its name,
-        points, mesh params, and the points that were slope-filled rather
+        points, mesh params, and the points that were filled in rather
         than measured (from KRAP's record, else the ones the probe can't
         reach)."""
         st = bm.get_status(self.reactor.monotonic())
@@ -4740,7 +4917,7 @@ class KRAP:
         y0, y1 = float(mp["min_y"]), float(mp["max_y"])
         dx, dy = (x1 - x0) / (nx - 1), (y1 - y0) / (ny - 1)
         dense = make(mp, pts)
-        # (slope-filled points weren't measured: they're not judged)
+        # (filled-in points weren't measured: they're not judged)
         tol = gcmd.get_float("TOLERANCE", 0.010, above=0.)
         layer = gcmd.get_float("LAYER_HEIGHT", 0.2, above=0.)
         spacings = sorted(self._num_list(
@@ -4887,11 +5064,14 @@ class KRAP:
                              " coordinates)"),
             "krap_cad_keepout.step": to_step(
                 boxes, title="KRAP: CAD keep-out reference").encode()}
-        outline = bed_outline(boxes, m.bed)
-        skipped, pieces = [], 1
-        if outline is not None:
-            poly, skipped, pieces = outline
-            files["krap_bed_shape.stl"] = to_bed_shape(poly)
+        skipped, pieces, shape_err = [], 1, None
+        try:
+            outline = bed_outline(boxes, m.bed)
+            if outline is not None:
+                poly, skipped, pieces = outline
+                files["krap_bed_shape.stl"] = to_bed_shape(poly)
+        except ValueError as e:
+            outline, shape_err = None, str(e)
         # earlier exports under other names
         for old in ("krap_zones.stl", "krap_zones.step", "krap_zones_orca.txt",
                     "krap_bed_shape.stl"):
@@ -4913,7 +5093,9 @@ class KRAP:
             "  krap_bed_shape.stl: slicer custom bed SHAPE (Bed shape >"
             " Custom): the slicer won't place or print in the zones"
             if outline is not None else
-            "  no bed shape: the zones cover the whole bed",
+            ("  no bed shape: %s (please report this)" % shape_err
+             if shape_err else
+             "  no bed shape: the zones cover the whole bed"),
             "  krap_bed_model.stl: slicer custom bed MODEL (Bed shape >"
             " Model): shows the zones, visual only",
             "  krap_cad_keepout.stl / .step: CAD keep-out reference, printer"
@@ -5058,10 +5240,19 @@ class KRAP:
                       for k in range(4)]
                 sink.append(max(z1) - min(z1))
         if cur_left:
-            out.append("  leftover after the first correction (avg over %d"
-                       " runs): current %.4f mm -> fitted %.4f mm"
+            out.append("  leftover after the first correction, judged by the"
+                       " fit itself (avg over %d runs): current %.4f mm ->"
+                       " fitted %.4f mm"
                        % (len(cur_left), sum(cur_left) / len(cur_left),
                           sum(fit_left) / len(fit_left)))
+        ho = qgl_holdout(tr, cur)
+        if ho is not None:
+            n, fit_m, cur_m, spread = ho
+            out.append("  checked on runs left out of the fit (%d): a fit"
+                       " without the run predicts its corrections to %.4f mm,"
+                       " the current corners to %.4f mm; the corners moved"
+                       " up to %.1f mm between those fits"
+                       % (n, fit_m, cur_m, max(spread)))
         good = trusted_fit(tr, cur) is not None
         if not good:
             out.append("  fit not trusted yet (needs 3+ corrections from"
@@ -5112,7 +5303,7 @@ class KRAP:
             n = sum(1 for row in reached for c in row if c)
             out.append("  full BED_MESH_CALIBRATE: one continuous scan, %d rows"
                        " (%s points wide), %d of %d points measured, %d filled"
-                       " by slope (Beacon scan or METHOD=rapid_scan;"
+                       " (Beacon scan or METHOD=rapid_scan;"
                        " otherwise stitched scans)"
                        % (len({r[0] for r in rows}), "/".join(str(w) for w in sorted(
                            {i1 - i0 + 1 for _j, i0, i1 in rows})), n,
@@ -5121,7 +5312,7 @@ class KRAP:
             grid, scans, covered = p["multi"]
             n = sum(1 for row in covered for c in row if c)
             out.append("  full BED_MESH_CALIBRATE: %d scans, %d of %d"
-                       " points measured, %d filled by slope"
+                       " points measured, %d filled"
                        % (len(scans), n, grid.nx * grid.ny,
                           grid.nx * grid.ny - n))
             for ix in scans:
@@ -5129,10 +5320,12 @@ class KRAP:
         home, res = p["home"], p["res"]
         bed_c = ((m.bed.x0 + m.bed.x1) / 2., (m.bed.y0 + m.bed.y1) / 2.)
         if home:
-            out.append("  Z home (home_xy_position, zero_reference_position):"
-                       " %.2f, %.2f%s" % (home[0], home[1], "" if home ==
-                                          bed_c else " (moved off the bed"
-                                          " centre to a safe spot)"))
+            (px, py), (nx, ny) = home
+            out.append("  Z home: probe over %.2f, %.2f ([beacon]"
+                       " home_xy_position, zero_reference_position), nozzle"
+                       " at %.2f, %.2f ([safe_z_home] home_xy_position)%s"
+                       % (px, py, nx, ny, "" if math.hypot(px - bed_c[0], py - bed_c[1]) < 0.01 else
+                          " (moved off the bed centre to a safe spot)"))
         else:
             out.append("  Z home: NO safe spot with the probe on the bed")
         if res:

@@ -7,7 +7,7 @@ KRAP keeps your toolhead out of places it can crash, and plans bed meshing and g
 You describe each obstacle (a motor mount, a bed clip, a doorframe-sized nozzle wiper) as a **red zone**. KRAP then:
 
 - **Blocks any move into a red zone**, from any source (macros, the console, the slicer), the same way Klipper blocks moves past the axis limits.
-- **Plans the bed mesh around the zones.** It works out the biggest area the probe can reach without the toolhead entering a zone. With a Beacon (or another scanning probe), it can scan the whole bed in one pass that narrows to squeeze between obstacles, then fills the few unreachable points from the slope of their neighbours.
+- **Plans the bed mesh around the zones.** It works out the biggest area the probe can reach without the toolhead entering a zone. With a Beacon (or another scanning probe), it can scan the whole bed in one pass that narrows to squeeze between obstacles, then fills the few unreachable points from a surface fitted to their measured neighbours.
 - **Plans the QGL probe points** so the gantry levels as wide as it safely can.
 - **Fills in your config for you.** Write `krap` instead of numbers in `[bed_mesh]`, `[quad_gantry_level]`, your Z homing position and `[resonance_tester]`, and KRAP puts its planned values there at startup.
 - **Learns your gantry pivot points** from your own QGL runs, so QGL needs fewer passes (optional).
@@ -365,7 +365,7 @@ points: krap
 gantry_corners: krap    # only after learning them, see QGL
 
 [beacon]                # or [safe_z_home]
-home_xy_position: krap  # the centre of the bed
+home_xy_position: krap  # the Z homing spot (see below)
 
 [resonance_tester]
 probe_points: krap      # the centre of travel, at Z resonance_z (20)
@@ -373,9 +373,14 @@ probe_points: krap      # the centre of travel, at Z resonance_z (20)
 
 At startup KRAP replaces each `krap` with values planned from your zones, bed limits and probe offset, before Klipper reads those sections. Change a zone, restart, and everything follows. This only works if `[include krap/krap.cfg]` comes **before** those sections, so make it the first line of `printer.cfg`.
 
-The **Z homing spot** is the centre of the bed. If that would put the nozzle in a red zone, or the probe off the bed, KRAP uses the nearest spot where both are fine. `zero_reference_position: krap` gets the same point, so the mesh's zero stays where Z was homed. The **resonance point** is the centre of travel, moved the same way if it's in a zone. `KRAP_CALC` prints both, and `KRAP_CENTER` drives the toolhead to either one.
+The **Z homing spot** is where the probe measures Z: the centre of the bed. The nozzle sits one probe offset away from it. The sections mean different things by `home_xy_position`, and KRAP fills each one accordingly:
 
-On Kalico you can also use `${krap.mesh_min}`, `${krap.mesh_max}`, `${krap.qgl_points}`, `${krap.home_xy}` and `${krap.resonance_point}` anywhere Kalico allows `${section.option}`.
+- `[beacon]` and `zero_reference_position` get the probe spot. Beacon moves the nozzle so the probe is over it (proximity homing), or puts the nozzle on it (contact homing).
+- `[safe_z_home]` gets the nozzle spot, so the probe lands on the probe spot.
+
+Either way the mesh's zero is the spot Z was homed on. If the nozzle would be in a red zone (with a Beacon: at either spot), or the probe off the bed, KRAP uses the nearest spot where everything is fine. The **resonance point** is the centre of travel, moved the same way if it's in a zone. `KRAP_CALC` prints both, and `KRAP_CENTER` drives the toolhead to either one.
+
+On Kalico you can also use `${krap.mesh_min}`, `${krap.mesh_max}`, `${krap.qgl_points}`, `${krap.home_xy}` (nozzle spot), `${krap.home_probe_xy}` (probe spot) and `${krap.resonance_point}` anywhere Kalico allows `${section.option}`.
 
 ---
 
@@ -392,9 +397,11 @@ With `override_bed_mesh: True` (the default), **every** `BED_MESH_CALIBRATE` goe
 
 ### Full-bed modes (`full_mesh`)
 
-- **`continuous`** (default, scanning probes): one scan of the whole bed. Rows near the obstacles get shorter to squeeze between them, and the few points the probe can't reach are filled from the slope of their measured neighbours. Works with Beacon's own scan, and with probes using the `rapid_scan` mesh method on Klipper or Kalico, including eddy-ng (on mainline Klipper, with eddy-ng's `bed_mesh.py` patch installed).
-- **`multi`**: several rectangular meshes, each clear of the zones, stitched into one, then the gaps are filled the same way. Used automatically for probes that can't do a continuous scan.
+- **`continuous`** (default, scanning probes): one scan of the whole bed. Rows near the obstacles get shorter to squeeze between them, and the few points the probe can't reach are filled in (see below). Works with Beacon's own scan, and with probes using the `rapid_scan` mesh method on Klipper or Kalico, including eddy-ng (on mainline Klipper, with eddy-ng's `bed_mesh.py` patch installed).
+- **`multi`**: several rectangular meshes, each clear of the zones, stitched into one, then the gaps are filled the same way. Each later scan is levelled to the earlier ones over the points they share. The console says how many points that was and how well they agree afterwards, with a `!!` warning when there are fewer than 3 or they differ by more than 0.03 mm (a weak seam), or when a scan shares none. Used automatically for probes that can't do a continuous scan.
 - **`single`**: one plain rectangle, the largest the probe can reach without entering a zone. No filling.
+
+**Filling the unreachable points.** Each one gets a surface fitted to its 20 nearest measured points: a plane, or a gentle curve on a coarse mesh where those points are spread over more than 40 mm. The value is kept within the measured range. This was checked by hiding corner-shaped patches of a real 51 × 71 mesh, also thinned to 26 × 36, 17 × 24 and 11 × 15, and filling them back in. Typical error was 5–8 µm, about half that of the old slope-continuation fill. The worst cases were 40–75 µm: a third of the old fill's worst on the dense mesh, and about the same on the thinned ones. Filled points are still a guess, so the KRAP page leaves them out of its numbers.
 
 ### Scanning around obstacles
 
@@ -467,7 +474,7 @@ A few more tests for anyone curious about how far a scanning probe can be pushed
 
 - **`KRAP_MESH_SHAPE [PROFILE=] [NOTE=]`** splits a saved mesh into tilt (left to right, front to back), bow along X and along Y (edges against the middle), twist (the saddle that frame or gantry racking makes) and whatever's left, all in mm. It doesn't scan. Each run adds a line to `krap_mesh_shape.csv`, so you can compare before and after changing the gantry, the bed mounting and so on; `NOTE=` (one word) labels the run. Slope-filled points are left out.
 
-On the compare view, points KRAP slope-filled in either mesh are now left out of the numbers too, so the extrapolated corners don't count as the "worst" point.
+On the compare view, points KRAP filled in (in either mesh) are now left out of the numbers too, so the extrapolated corners don't count as the "worst" point.
 
 ---
 
@@ -483,7 +490,7 @@ QGL works out each Z motor's correction from `gantry_corners`: where the gantry 
 
 1. Set `qgl_log: True` in `[krap]` and restart.
 2. Run `QUAD_GANTRY_LEVEL` a few times, ideally starting from a tilted gantry: turn the motors off, nudge one corner, home, then QGL.
-3. Run `KRAP_QGL_CORNERS` to see the fitted corners, their uncertainty, and how much a first correction would leave over with the current and fitted corners.
+3. Run `KRAP_QGL_CORNERS` to see the fitted corners, their uncertainty, and how much a first correction would leave over with the current and fitted corners. That last estimate comes from the fit itself, so it also checks the fit on runs it hasn't seen. Each run is left out in turn, the corners are fitted from the rest, and KRAP reports how well they predict the left-out run's corrections, next to your current corners, plus how much the corners moved between those fits. A fit that predicts runs it never saw, and barely moves, is one to trust.
 4. When it says the fit is trusted, run `KRAP_QGL_CORNERS APPLY=1`, then set `gantry_corners: krap` in `[quad_gantry_level]` so they're used after every restart.
 
 `KRAP_QGL_LOG` lists recent runs (each pass's range, which corner was furthest out) and checks each Z motor for **slack**: a motor that consistently moves a little more or less than asked when going down. A motor flagged there is worth checking for belt tension or a loose pulley.
@@ -581,7 +588,7 @@ How zones are exported:
 
 - **Margin included:** the boxes are the shape KRAP actually enforces.
 - **Open-ended sides are cut at the travel limits.** A zone with only `x_max` and `y_max` becomes a box from the corner of the machine. A zone with no Z limits runs from Z0 to the top of the Z travel, which Orca writes as a full-height volume.
-- **The bed shape can only notch zones that reach the bed edge.** Slicers use just the outer outline, so a zone in the middle of the bed would be a hole. `KRAP_EXPORT` lists any zone it had to leave out. If zones split the bed into separate pieces, the shape is the largest piece.
+- **The bed shape can only notch zones that reach the bed edge.** Slicers use just the outer outline, so a zone in the middle of the bed would be a hole. `KRAP_EXPORT` lists any zone it had to leave out. If zones split the bed into separate pieces (pieces that only touch at a corner count as separate), the shape is the largest piece. KRAP checks the outline against the zones before writing it.
 - Zones you've switched off (`enabled: False` or `KRAP_SET`) are left out.
 - **Printing-only zones are included.** Slicer volumes only apply to the print, which is exactly when those zones are enforced.
 
@@ -599,7 +606,7 @@ Open **KRAP** in Mainsail's sidebar, or go to `http://<printer>/server/krap`.
 - **Red zones:** turn zones on and off without a restart. Turning one off asks for confirmation. Printing-only zones are tagged "while printing" and say whether they're enforced right now; zones with `probing: allow` are tagged "probing passes over".
 - **Machine / Mesh plan / QGL points:** what KRAP planned and where each value came from (including the Z homing spot and the resonance point), with ready-to-paste config.
 - **Slicer export:** the zones as OrcaSlicer collision volumes, ready to copy, and a button that writes the bed shape, bed model and CAD files.
-- **Heightmap:** the loaded mesh profile, top-down, with the slope-filled points left out. The colour scale and the range only use measured points. Hover for values; tick the box to show the filled points hatched.
+- **Heightmap:** the loaded mesh profile, top-down, with the filled-in points left out. The colour scale and the range only use measured points. Hover for values; tick the box to show the filled points hatched.
 
 ![Heightmap with filled points shown](docs/heightmap.png)
 

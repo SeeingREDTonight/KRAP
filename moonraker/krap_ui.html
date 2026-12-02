@@ -109,7 +109,7 @@ button.primary{background:var(--brand);border-color:var(--violet);color:var(--gh
     <canvas id="hm"></canvas>
     <div class="legend"><span id="hmLo">—</span><span class="bar"></span><span id="hmHi">—</span></div>
     <div id="hmReadout">Hover the heightmap for values.</div>
-    <div class="layers"><label><input type="checkbox" id="hmShowFilled"> show slope-filled points (hatched)</label></div>
+    <div class="layers"><label><input type="checkbox" id="hmShowFilled"> show filled points (hatched)</label></div>
     <div class="layers" style="margin-top:6px">
       <label><input type="checkbox" id="hmCompare"> compare two meshes</label>
       <span id="hmPick" style="display:none;gap:8px;align-items:center;flex-wrap:wrap">
@@ -184,7 +184,7 @@ const LAYERS = [
   {id:"travel",  label:"Travel",       color:"var(--lavender)", on:true},
   {id:"bed",     label:"Bed",          color:"var(--cyan)",     on:true},
   {id:"reach",   label:"Probe reach",  color:"var(--spark)",    on:true},
-  {id:"mesh",    label:"Full mesh (● slope-filled)", color:"var(--violet)", on:true},
+  {id:"mesh",    label:"Full mesh (● filled)", color:"var(--violet)", on:true},
   {id:"last",    label:"Last mesh",    color:"var(--pink)",     on:true},
   {id:"qgl",     label:"QGL points",   color:"var(--flare)",    on:true},
   {id:"objects", label:"Print objects",color:"var(--green)",    on:true},
@@ -333,7 +333,7 @@ function render() {
     const p0 = S.full_mesh_path[0];
     g += `<circle cx="${sx(p0[0])}" cy="${sy(p0[1])}" r="${3*k}" fill="#a07ee0"><title>scan start</title></circle>`;
     for (const p of (S.full_mesh_unreached || []))
-      g += `<circle cx="${sx(p[0])}" cy="${sy(p[1])}" r="${1.8*k}" fill="#ff6b35"><title>filled by slope ${f(p[0],1)}, ${f(p[1],1)}</title></circle>`;
+      g += `<circle cx="${sx(p[0])}" cy="${sy(p[1])}" r="${1.8*k}" fill="#ff6b35"><title>filled in ${f(p[0],1)}, ${f(p[1],1)}</title></circle>`;
   } else if (layerOn.mesh && S.full_mesh_scans && S.full_mesh_scans.length > 1) {
     S.full_mesh_scans.forEach((r, i) => {
       g += rectEl(r, `fill="rgba(123,82,193,.18)" stroke="#7b52c1" stroke-width="${sw(1.5)}"`);
@@ -341,7 +341,7 @@ function render() {
       g += `<text x="${sx(cx)}" y="${sy(cy)}" fill="#a07ee0" font-size="${11*k}" font-family="JetBrains Mono,monospace" text-anchor="middle" dominant-baseline="middle">scan ${i + 1}</text>`;
     });
     for (const p of (S.full_mesh_unreached || []))
-      g += `<circle cx="${sx(p[0])}" cy="${sy(p[1])}" r="${1.8*k}" fill="#ff6b35"><title>filled by slope ${f(p[0],1)}, ${f(p[1],1)}</title></circle>`;
+      g += `<circle cx="${sx(p[0])}" cy="${sy(p[1])}" r="${1.8*k}" fill="#ff6b35"><title>filled in ${f(p[0],1)}, ${f(p[1],1)}</title></circle>`;
   } else if (layerOn.mesh && S.full_mesh)
     g += rectEl(S.full_mesh, `fill="rgba(123,82,193,.22)" stroke="#7b52c1" stroke-width="${sw(1.5)}"`);
   if (layerOn.last && S.last_mesh && S.last_mesh.path) {
@@ -474,7 +474,8 @@ function renderSide() {
     <dt>Probe inset</dt><dd>${f(S.probe_inset, 1)} mm</dd>
     <dt>Scan <span class="src">${esc(S.scan_source || "")}</span></dt><dd>along ${(S.scan_direction || "?").toUpperCase()} · overscan ${f(S.scan_overscan, 1)}</dd>
     <dt>Probe reach</dt><dd>${rectTxt(S.probe_reach)}</dd>
-    <dt>Z home <span class="src">home_xy_position · zero_reference_position</span></dt><dd>${S.home_xy ? `X ${f(S.home_xy[0])} · Y ${f(S.home_xy[1])}` : "no safe spot"}</dd>
+    <dt>Z home, probe <span class="src">[beacon] home_xy_position · zero_reference_position</span></dt><dd>${S.home_probe_xy ? `X ${f(S.home_probe_xy[0])} · Y ${f(S.home_probe_xy[1])}` : "no safe spot"}</dd>
+      <dt>Z home, nozzle <span class="src">[safe_z_home] home_xy_position</span></dt><dd>${S.home_xy ? `X ${f(S.home_xy[0])} · Y ${f(S.home_xy[1])}` : "no safe spot"}</dd>
     <dt>Resonance <span class="src">probe_points</span></dt><dd>${S.resonance_xy ? `X ${f(S.resonance_xy[0])} · Y ${f(S.resonance_xy[1])}` : "no safe spot"}</dd>`;
 
   const lm = S.last_mesh;
@@ -483,15 +484,15 @@ function renderSide() {
       ? `<dt>Full mesh</dt><dd>one continuous scan</dd>
     <dt class="src">rows</dt><dd>${S.full_mesh_rows[0]} rows, ${S.full_mesh_rows[1].join(" / ")} points wide</dd>
     <dt class="src">area</dt><dd>${rectTxt(S.full_mesh_rect)}</dd>
-    <dt>Coverage</dt><dd>${(S.full_mesh_coverage * 100).toFixed(1)}% measured · ${(S.full_mesh_unreached || []).length} pts slope-filled</dd>`
+    <dt>Coverage</dt><dd>${(S.full_mesh_coverage * 100).toFixed(1)}% measured · ${(S.full_mesh_unreached || []).length} pts filled</dd>`
       : S.full_mesh_mode === "multi"
       ? `<dt>Full mesh</dt><dd>${S.full_mesh_scans.length} scans, stitched</dd>` +
         S.full_mesh_scans.map((r, i) => `<dt class="src">scan ${i + 1}</dt><dd>${rectTxt(r)}</dd>`).join("") +
-        `<dt>Coverage</dt><dd>${(S.full_mesh_coverage * 100).toFixed(1)}% measured · ${(S.full_mesh_unreached || []).length} pts slope-filled</dd>`
+        `<dt>Coverage</dt><dd>${(S.full_mesh_coverage * 100).toFixed(1)}% measured · ${(S.full_mesh_unreached || []).length} pts filled</dd>`
       : `<dt>Full mesh</dt><dd>${rectTxt(S.full_mesh)}</dd>
     <dt>Coverage</dt><dd>${S.full_mesh_coverage === null || S.full_mesh_coverage === undefined ? "—" : (S.full_mesh_coverage * 100).toFixed(1) + "% of reach"}</dd>`}
     <dt>BED_MESH_CALIBRATE</dt><dd>${S.bed_mesh_override ? '<span style="color:var(--green)">goes through KRAP</span>' : "not overridden (use KRAP_MESH)"}</dd>
-    <dt>Last mesh</dt><dd>${lm ? rectTxt(lm.rect) + (lm.adaptive ? " (adaptive)" : "") + (lm.path ? ` (continuous, ${lm.filled} filled)` : "") + (lm.scans ? ` (${lm.scans.length} scans, ${lm.filled} filled${lm.stitch_offsets && lm.stitch_offsets.length ? ", offset " + lm.stitch_offsets.map(o => (o >= 0 ? "+" : "") + o.toFixed(4)).join("/") + " mm" : ""})` : "") : "none since restart"}</dd>`;
+    <dt>Last mesh</dt><dd>${lm ? rectTxt(lm.rect) + (lm.adaptive ? " (adaptive)" : "") + (lm.path ? ` (continuous, ${lm.filled} filled)` : "") + (lm.scans ? ` (${lm.scans.length} scans, ${lm.filled} filled${lm.stitch_offsets && lm.stitch_offsets.length ? ", offset " + lm.stitch_offsets.map(o => (o >= 0 ? "+" : "") + o.toFixed(4)).join("/") + " mm" : ""}${lm.seams && lm.seams.length ? ", seams " + lm.seams.map(m => m.shared ? `${m.shared} pts ±${(m.max * 1000).toFixed(0)} µm` : "not levelled").join(" / ") : ""})` : "") : "none since restart"}</dd>`;
   const r = S.probe_reach;
   $("snipMesh").textContent = r
     ? `[bed_mesh]\nmesh_min: ${f(r[0])},${f(r[1])}\nmesh_max: ${f(r[2])},${f(r[3])}`
@@ -575,7 +576,7 @@ function diffSource() {
   const ny = a.length, nx = a[0].length;
   const [x0, y0, x1, y1] = pa;
   const dx = (x1 - x0) / (nx - 1), dy = (y1 - y0) / (ny - 1);
-  // points KRAP slope-filled (not measured) in either mesh: left out
+  // points KRAP filled (not measured) in either mesh: left out
   const filled = new Set();
   let known = 0;
   for (const [nm, mat] of [[CMP.a, a], [CMP.b, b]]) {
@@ -880,13 +881,13 @@ function renderHeightmap() {
   let maskNote = "";
   if (SRC.diff) {
     for (const k of SRC.filled || []) filled.add(k);
-    maskNote = filled.size ? `${filled.size} slope-filled points left out of the numbers` : "";
+    maskNote = filled.size ? `${filled.size} filled points left out of the numbers` : "";
   }
   else if (mk && mk.nx === nx && mk.ny === ny && Math.abs(mk.sum - sum) < 1e-3)
     for (const [i, j] of mk.filled) filled.add(j * nx + i);
   else
     maskNote = mk ? "profile changed since KRAP filled it: showing every point"
-                  : "no slope-filled points recorded for this profile";
+                  : "no filled points recorded for this profile";
   let lo = Infinity, hi = -Infinity, alo = Infinity, ahi = -Infinity, n = 0, acc = 0;
   for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
     const v = m[j][i];
@@ -955,8 +956,8 @@ function renderHeightmap() {
       `<span>tilt X <b>${um(t.tiltx)}</b> · Y <b>${um(t.tilty)}</b> <span class="muted">(drift)</span></span>` +
       `<span>scan lag <b>${t.lag === null ? "—" : (t.lag >= 0 ? "+" : "") + t.lag.toFixed(2) + " mm"}</b> <span class="muted">(reading delay along X)</span></span>` +
       `<span>RMS without tilt ${um(t.flat)}</span>` +
-      `<span class="muted">${filled.size ? filled.size + " slope-filled points left out" :
-         SRC.known < 2 ? "slope-filled points unknown for " + (SRC.known ? "one mesh" : "these meshes") + ": every point counted" : ""}</span>`;
+      `<span class="muted">${filled.size ? filled.size + " filled points left out" :
+         SRC.known < 2 ? "filled points unknown for " + (SRC.known ? "one mesh" : "these meshes") + ": every point counted" : ""}</span>`;
     return;
   }
   $("hmStats").innerHTML =
@@ -975,7 +976,7 @@ $("hm").addEventListener("pointermove", ev => {
   if (i < 0 || j < 0 || i >= HM.nx || j >= HM.ny) { $("hmReadout").textContent = "Hover the heightmap for values."; return; }
   const isF = HM.filled.has(j * HM.nx + i);
   $("hmReadout").innerHTML = `X ${f(HM.x0 + i * HM.dx, 1)} Y ${f(HM.y0 + j * HM.dy, 1)} · ` +
-    (isF ? `<span style="color:var(--ash)">filled by slope (not measured)${showFilled ? " · " + f(HM.m[j][i], 4) : ""}</span>`
+    (isF ? `<span style="color:var(--ash)">filled in (not measured)${showFilled ? " · " + f(HM.m[j][i], 4) : ""}</span>`
          : `<b>${f(HM.m[j][i], 4)} mm</b>`);
 });
 $("hm").addEventListener("pointerleave", () => $("hmReadout").textContent = "Hover the heightmap for values.");
