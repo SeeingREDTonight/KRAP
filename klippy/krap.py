@@ -2507,6 +2507,11 @@ class KRAP:
                        lambda: setattr(helper, "finalize_callback", orig_fin)]
         else:
             pm = obj
+            # read before swapping anything, so a missing helper leaves
+            # bed_mesh untouched
+            ph = getattr(pm, "probe_helper", None)
+            if ph is None:
+                return False
             rsh = pm.rapid_scan_helper
             orig_iter = pm.iter_rapid_path
             orig_fin = rsh.finalize_callback
@@ -2562,8 +2567,7 @@ class KRAP:
                 state["fell_back"] = True
             pm.iter_rapid_path = it
             rsh.finalize_callback = fin
-            pm.probe_helper.start_probe = no_point_probe
-            ph = pm.probe_helper
+            ph.start_probe = no_point_probe
             restore = [lambda: pm.__dict__.pop("iter_rapid_path", None),
                        lambda: setattr(rsh, "finalize_callback", orig_fin),
                        lambda: ph.__dict__.pop("start_probe", None)]
