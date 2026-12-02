@@ -3475,8 +3475,17 @@ class KRAP:
                 out[key + "_target"] = round(target, 1)
             except Exception:
                 pass
-        for name in ("temperature_sensor chamber", "heater_generic chamber",
-                     "temperature_sensor chamber_temp"):
+        names = ["temperature_sensor chamber", "heater_generic chamber",
+                 "temperature_fan chamber", "temperature_sensor chamber_temp"]
+        try:
+            # any other temperature object with "chamber" in its name
+            names += [n for n, _o in self.printer.lookup_objects()
+                      if n.split()[0] in ("temperature_sensor",
+                                          "temperature_fan", "heater_generic")
+                      and "chamber" in n.lower() and n not in names]
+        except Exception:
+            pass
+        for name in names:
             obj = self.printer.lookup_object(name, None)
             if obj is not None:
                 try:
