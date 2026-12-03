@@ -2,7 +2,14 @@
 
 ## Safe probe points
 
-`points: krap` in `[quad_gantry_level]` places the four QGL probe points as far apart as possible, with the probe inside the bed and the **nozzle** (QGL moves the nozzle, not the probe) clear of every zone. `KRAP_CALC` prints them if you'd rather paste numbers. Zones with `probing: allow` are ignored here too, and don't block QGL's moves. QGL flies straight from wherever the toolhead is to its first point, so KRAP first takes it there along a zone-safe route (raised to `horizontal_move_z`).
+`points: krap` in `[quad_gantry_level]` places the four QGL probe points as far apart as possible, with:
+
+- the probe inside the bed;
+- the **nozzle** clear of every zone (QGL moves the nozzle, not the probe).
+
+`KRAP_CALC` prints them if you'd rather paste numbers. Zones with `probing: allow` are ignored here too, and don't block QGL's moves.
+
+QGL flies straight from wherever the toolhead is to its first point, so KRAP first takes it there along a zone-safe route, raised to `horizontal_move_z`.
 
 ## Learning the gantry corners (optional)
 

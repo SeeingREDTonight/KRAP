@@ -153,14 +153,7 @@ Many wipers are low enough that the toolhead clears them at probing height. By d
 - **it doesn't block moves while KRAP runs a bed mesh or QGL**, even during a print;
 - **it still blocks everything else**, including the print itself if it's a printing-only zone.
 
-```ini
-[krap_redzone wiper]
-x_min: 148.5
-x_max: 188.5
-y_max: 10
-enforce: printing
-probing: allow
-```
+The [wiper example](#example-a-wiper-on-the-front-edge) above uses it.
 
 **Only use it if the toolhead really clears the obstacle** at your probing height: `horizontal_move_z` in `[bed_mesh]` and `[quad_gantry_level]`, and the scan height for scanning probes. Check by moving the nozzle over it at that height before trusting it. The exemption covers `BED_MESH_CALIBRATE` (when `override_bed_mesh` is on), `KRAP_MESH` and `QUAD_GANTRY_LEVEL`.
 
@@ -181,7 +174,6 @@ To find `z_max`, park the nozzle just beside the obstacle and jog Z down until t
 ## Measuring tips
 
 - **Measure each edge twice**, approaching from a little further away the second time. The two readings should agree within a few tenths of a millimetre.
-- **Never measure with the motors off.** Pushing the toolhead by hand loses its position, so the numbers would mean nothing. KRAP only enforces zones once X and Y are homed for the same reason (see `require_homed`). A zone that only limits Z (no X or Y limits) is enforced as soon as Z is homed.
-- **Check the homing position.** KRAP can't check every home (see [Homing past a red zone](homing.md)), so make sure homing itself doesn't drive into an obstacle.
+- **Never measure with the motors off.** Pushing the toolhead by hand loses its position, so the numbers would mean nothing. For the same reason KRAP only enforces zones once X and Y are homed (`require_homed`), or Z for a zone that only limits Z.
 - **Several obstacles?** Give each its own section with its own name, such as `[krap_redzone front_right]` or `[krap_redzone wiper]`.
-- **Check them by eye afterwards** with `KRAP_ZONE_TOUR ZONE=name`. It raises the nozzle to `Z` (10 mm), goes round the zone `CLEARANCE` mm (5) outside it, slowly, and pauses at each corner so you can see how close the nozzle comes to the real obstacle. It does one zone per run, so running the next one is your go-ahead to continue. Sides it can't trace without crossing a zone, or along the edge of travel, are skipped. The normal zone checks stay on throughout. It's meant for checking your measurements, not for finding where a new obstacle is: measure first.
+- **Check them by eye afterwards** with `KRAP_ZONE_TOUR ZONE=name`. It goes slowly round the zone at Z10, 5 mm outside it (`Z=`, `CLEARANCE=`), pausing at each corner so you can see how close the nozzle comes to the real thing. One zone per run; sides it can't trace safely are skipped. It checks measurements, so measure first.

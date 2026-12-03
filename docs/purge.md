@@ -7,7 +7,10 @@ Add `[krap_purge]` to `krap.cfg` (the template has every option, commented) and 
 | `KRAP_PARKING` | `SMART_PARK` | park at the start of the planned purge, at `park_height`, ready to heat up there |
 | `PURGE_KRAP` | `LINE_PURGE` | draw the purge next to the print |
 
-The KAMP names are added only if nothing else uses them. If KAMP is installed, its macros are left alone and KRAP logs a warning; set `kamp_aliases: force` to replace them, or `off` to never add them. Any `[krap_purge]` option you don't set falls back to KAMP's `_KAMP_Settings` value when KAMP is installed (`purge_height`, `purge_margin`, `purge_amount`, `flow_rate`, `tip_distance`, `smart_park_height`), so switching over needs no retuning.
+**Coming from KAMP?**
+
+- The KAMP names are added only if nothing else uses them. If KAMP is installed, its macros are left alone and KRAP logs a warning. Set `kamp_aliases: force` to replace them, or `off` to never add them.
+- Any `[krap_purge]` option you don't set falls back to KAMP's `_KAMP_Settings` value (`purge_height`, `purge_margin`, `purge_amount`, `flow_rate`, `tip_distance`, `smart_park_height`), so switching over needs no retuning.
 
 Use them in your start macro where KAMP's would go, after the bed mesh, with the nozzle hot:
 

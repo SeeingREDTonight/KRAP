@@ -13,10 +13,14 @@ With `override_bed_mesh: True` (the default), **every** `BED_MESH_CALIBRATE` goe
 ## Full-bed modes (`full_mesh`)
 
 - **`continuous`** (default, scanning probes): one scan of the whole bed. Rows near the obstacles get shorter to squeeze between them, and the few points the probe can't reach are filled in (see below). Which probes can do it: see [Which mesh your probe gets](#which-mesh-your-probe-gets).
-- **`multi`**: several rectangular meshes, each clear of the zones, stitched into one, then the gaps are filled the same way. Each later scan is levelled to the earlier ones over the points they share. The console says how many points that was and how well they agree afterwards, with a `!!` warning when there are fewer than 3 or they differ by more than 0.03 mm (a weak seam), or when a scan shares none. Used automatically when a continuous scan isn't possible.
+- **`multi`**: several rectangular meshes, each clear of the zones, stitched into one, then the gaps are filled the same way. Used automatically when a continuous scan isn't possible.
 - **`single`**: one plain rectangle, the largest the probe can reach without entering a zone. No filling.
 
-**Filling the unreachable points.** Each one gets a surface fitted to its 20 nearest measured points: a plane, or a gentle curve on a coarse mesh where those points are spread over more than 40 mm. The value is kept within the measured range. In tests that hid corner-shaped patches of a real 51 × 71 mesh (and the same mesh thinned to 26 × 36, 17 × 24 and 11 × 15) and filled them back in, the typical error was 5-8 µm and the worst 40-75 µm. Filled points are still a guess, so the KRAP page leaves them out of its numbers.
+**How `multi` stitches.** Each later scan is levelled to the earlier ones over the points they share. The console says how many points that was and how well they agree afterwards. A `!!` warning marks a weak seam: fewer than 3 shared points, a difference of more than 0.03 mm, or a scan that shares none.
+
+**Filling the unreachable points.** Each one is estimated from its 20 nearest measured points, and kept within the measured range. Usually that's a flat plane through them; on a coarse mesh, where those points spread over more than 40 mm, it's a gentle curve.
+
+How good is the guess? In tests that hid corner-shaped patches of a real 51 × 71 mesh (and the same mesh thinned to 26 × 36, 17 × 24 and 11 × 15) and filled them back in, the typical error was 5-8 µm and the worst 40-75 µm. Filled points are still a guess, so the KRAP page leaves them out of its numbers.
 
 ## Which mesh your probe gets
 
@@ -37,11 +41,22 @@ A continuous scan doesn't have to give up on rows an obstacle cuts in two. Where
 
 ## Zones the probe can pass over
 
-By default the mesh plans around **every** zone, including [printing-only](red-zones.md#zones-that-only-apply-while-printing) ones, because meshing usually runs inside `PRINT_START`, while the print is already running. If the toolhead clears a zone at probing height, such as a low wiper, add `probing: allow` to it. The mesh then measures straight over it, and the zone doesn't block the mesh's moves. See [Letting the probe pass over a zone](red-zones.md#letting-the-probe-pass-over-a-zone).
+The mesh plans around every zone, [printing-only](red-zones.md#zones-that-only-apply-while-printing) ones included, since meshing usually runs inside `PRINT_START`. If the toolhead clears a zone at probing height, [`probing: allow`](red-zones.md#letting-the-probe-pass-over-a-zone) lets the mesh measure straight over it.
 
 ## Checking a reused mesh (optional)
 
-If your print start loads a saved mesh (`BED_MESH_PROFILE LOAD=…`) instead of making a new one, KRAP can check it's still fit to use. KRAP notes when, and at what bed temperature, each mesh it runs was made. Set `mesh_max_age` (hours) and/or `mesh_max_temp_diff` (°C) in `[krap]`, and loading a mesh that's older, or that was made at a bed temperature further away than that from now, does what `mesh_stale_action` says: `warn` (the default) loads it and prints a warning, `error` stops the macro without loading it, and `rescan` makes the mesh again instead of loading the old one. A mesh KRAP has no record of (one made before this, or one replaced since) counts as stale. Both are off unless you set them; if you mesh right before every print, you don't need this.
+If you mesh before every print, skip this. It's off by default.
+
+If your print start loads a saved mesh (`BED_MESH_PROFILE LOAD=…`), KRAP can check it's still fit to use. It notes when, and at what bed temperature, each mesh was made. Set either or both limits in `[krap]`:
+
+- `mesh_max_age`: hours
+- `mesh_max_temp_diff`: °C away from the bed temperature now
+
+A mesh past either limit, or one KRAP has no record of, gets `mesh_stale_action`:
+
+- `warn` (default): loads it with a warning
+- `error`: stops the macro
+- `rescan`: makes a new one
 
 ## The result
 
@@ -57,6 +72,6 @@ The scanning-probe experiments are kept out of KRAP itself, in `klippy/krap_lab.
 
 ## Mesh shape and comparing meshes
 
-**Comparing meshes on the KRAP page.** On the heightmap card, tick *compare two meshes* and pick two profiles, for example today's `default` minus last week's. The map then shows the difference (red higher, blue lower, on a scale centred on zero) with RMS, worst point, offset removed, tilt, scan lag and RMS without tilt.
+**Comparing meshes on the KRAP page.** On the heightmap card, tick *compare two meshes* and pick two profiles, for example today's `default` minus last week's. The map then shows the difference (red higher, blue lower, centred on zero) with RMS, worst point, offset removed, tilt, scan lag and RMS without tilt. Points KRAP filled in, in either mesh, are left out of those numbers, so the guessed corners don't count as the worst point.
 
-- **`KRAP_MESH_SHAPE [PROFILE=] [NOTE=]`** splits a saved mesh into tilt (left to right, front to back), bow along X and along Y (edges against the middle), twist (the saddle that frame or gantry racking makes) and whatever's left, all in mm. It doesn't scan. Each run adds a line to `krap_mesh_shape.csv`, so you can compare before and after changing the gantry, the bed mounting and so on; `NOTE=` (one word) labels the run. Slope-filled points are left out. Points KRAP filled in (in either mesh) are left out of the numbers, so the extrapolated corners don't count as the "worst" point.
+- **`KRAP_MESH_SHAPE [PROFILE=] [NOTE=]`** splits a saved mesh into tilt (left to right, front to back), bow along X and along Y (edges against the middle), twist (the saddle that frame or gantry racking makes) and whatever's left, all in mm. It doesn't scan. Each run adds a line to `krap_mesh_shape.csv`, so you can compare before and after changing the gantry, the bed mounting and so on; `NOTE=` (one word) labels the run. Filled-in points are left out.
