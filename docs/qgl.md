@@ -10,7 +10,12 @@ QGL works out each Z motor's correction from `gantry_corners`: where the gantry 
 
 1. Set `qgl_log: True` in `[krap]` and restart.
 2. Run `QUAD_GANTRY_LEVEL` a few times, ideally starting from a tilted gantry: turn the motors off, nudge one corner, home, then QGL.
-3. Run `KRAP_QGL_CORNERS` to see the fitted corners, their uncertainty, and how much a first correction would leave over with the current and fitted corners. That last estimate comes from the fit itself, so it also checks the fit on runs it hasn't seen. Each run is left out in turn, the corners are fitted from the rest, and KRAP reports how well they predict the left-out run's corrections, next to your current corners, plus how much the corners moved between those fits. A fit that predicts runs it never saw, and barely moves, is one to trust.
+3. Run `KRAP_QGL_CORNERS`. It shows:
+   - the fitted corners and their uncertainty;
+   - how much a first correction would leave over, with your current corners and with the fitted ones;
+   - a check on runs the fit hasn't seen: each run is left out in turn, the corners are fitted from the rest, and KRAP reports how well they predict the left-out run's corrections (next to your current corners), and how far the corners moved between those fits.
+
+   A fit that predicts runs it never saw, and barely moves between fits, is one to trust.
 4. When it says the fit is trusted, run `KRAP_QGL_CORNERS APPLY=1`, then set `gantry_corners: krap` in `[quad_gantry_level]` so they're used after every restart.
 
 `KRAP_QGL_LOG` lists recent runs (each pass's range, which corner was furthest out) and checks each Z motor for **slack**: a motor that consistently moves a little more or less than asked when going down. A motor flagged there is worth checking for belt tension or a loose pulley.

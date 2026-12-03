@@ -4,8 +4,7 @@
 
 - Klipper or Kalico, recent enough to have `[bed_mesh]` `ADAPTIVE` support.
 - Moonraker and Mainsail for the KRAP page (optional; the Klipper side works without them).
-- Any probe. The single-pass mesh that squeezes between obstacles needs a scanning probe: Beacon, eddy-ng, or a probe that uses Klipper/Kalico's own `rapid_scan` mesh method. Other probes get a mesh stitched together from several smaller ones.
-- eddy-ng on mainline Klipper: the one-pass scan needs eddy-ng's own `bed_mesh.py` patch (its `install.sh` makes it). Without the patch, when a rapid scan is requested and a zone is in the way, KRAP meshes around the zones without the one-pass scan (stitched from several scans, or the largest clear area when only one scan fits) and says so once.
+- Any probe. The one-pass mesh that squeezes between obstacles needs a scanning probe (Beacon, eddy-ng, or one that uses the `rapid_scan` mesh method); see [Which mesh your probe gets](bed-mesh.md#which-mesh-your-probe-gets). eddy-ng on mainline Klipper also needs eddy-ng's `bed_mesh.py` patch.
 - Tested on CoreXY with a quad gantry (Sovol SV08). Red zones themselves work on any kinematics.
 
 ## Install
@@ -21,16 +20,18 @@ cd KRAP
 ./install.sh
 ```
 
-The script:
+What it installs, without asking:
 
-1. Links `krap.py`, `krap_redzone.py` and `krap_purge.py` into Klipper. It uses `klippy/plugins/` on Kalico and `klippy/extras/` on mainline Klipper, chosen automatically.
-2. Links the KRAP page component into Moonraker.
-3. Hides those links from Klipper's and Moonraker's git, so the update manager doesn't call them "dirty".
-4. Copies `krap.cfg` into a `krap/` folder in your config folder. **An existing `krap.cfg` is never overwritten.** If an older install left `krap.cfg` loose in the config folder, it offers to move it into `krap/` and update the include in `printer.cfg` (backup: `printer.cfg.before-krap-folder`).
-5. Asks before adding `[include krap/krap.cfg]` as the first line of `printer.cfg`, and keeps a backup (`printer.cfg.before-krap`).
-6. Adds `[krap_ui]` to `moonraker.conf`, and asks whether to add KRAP to the update manager.
-7. Adds the KRAP link to Mainsail's sidebar (`.theme/navi.json`), keeping any links already there.
-8. Asks before restarting Klipper and Moonraker.
+- the plugin files, linked into Klipper (`klippy/plugins/` on Kalico, `klippy/extras/` on mainline Klipper, chosen automatically), and the KRAP page component, linked into Moonraker. Both are hidden from git, so the update manager doesn't call Klipper or Moonraker "dirty";
+- `krap.cfg`, copied into a `krap/` folder in your config folder. An existing `krap.cfg` is never overwritten;
+- `[krap_ui]` in `moonraker.conf`, and a KRAP link in Mainsail's sidebar (`.theme/navi.json`), next to any links already there.
+
+What it asks first:
+
+- whether to add `[include krap/krap.cfg]` as the first line of `printer.cfg`. Your old file is kept as `printer.cfg.before-krap`;
+- whether to move a `krap.cfg` left loose in the config folder by an older install into `krap/`, updating the include (backup: `printer.cfg.before-krap-folder`);
+- whether to add KRAP to Moonraker's update manager;
+- whether to restart Klipper and Moonraker.
 
 Re-running it is safe, and fixes broken links. If your folders aren't in the usual places, tell it where they are:
 
@@ -86,14 +87,15 @@ cd ~/KRAP && git pull
 
 Then restart Klipper. Updating never touches your `krap.cfg`. After updating from a version that kept its files loose in the config folder, run `~/KRAP/install.sh` once to move `krap.cfg` into `krap/` too; KRAP moves its other files itself.
 
-To clear KRAP off your printer:
+To take KRAP off your printer, in this order:
 
-```bash
-~/KRAP/install.sh --uninstall
-```
+1. In your config, replace every `krap` placeholder with numbers (`KRAP_CALC` prints the planned values) and remove `[include krap/krap.cfg]` from `printer.cfg`. Klipper won't start with a `krap` value and no KRAP to fill it in.
+2. Remove `[krap_ui]` and `[update_manager krap]` from `moonraker.conf`.
+3. Run the uninstaller. It removes the links, the git excludes and the sidebar entry, and leaves your config alone:
 
-This removes the links, the git excludes and the sidebar entry. It deliberately leaves your config alone. Then:
+   ```bash
+   ~/KRAP/install.sh --uninstall
+   ```
 
-- remove `[include krap/krap.cfg]` from `printer.cfg`, and replace any `krap` placeholders with numbers **first**, or Klipper won't start;
-- remove `[krap_ui]` and `[update_manager krap]` from `moonraker.conf`;
-- delete the `krap/` folder in your config folder (config, logs and exports) and `~/KRAP` if you like.
+4. Restart Klipper and Moonraker.
+5. If you like, delete the `krap/` folder in your config folder (config, logs and exports) and `~/KRAP`.

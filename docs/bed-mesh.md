@@ -12,11 +12,24 @@ With `override_bed_mesh: True` (the default), **every** `BED_MESH_CALIBRATE` goe
 
 ## Full-bed modes (`full_mesh`)
 
-- **`continuous`** (default, scanning probes): one scan of the whole bed. Rows near the obstacles get shorter to squeeze between them, and the few points the probe can't reach are filled in (see below). Works with Beacon's own scan, and with probes using the `rapid_scan` mesh method on Klipper or Kalico, including eddy-ng (on mainline Klipper, with eddy-ng's `bed_mesh.py` patch installed).
-- **`multi`**: several rectangular meshes, each clear of the zones, stitched into one, then the gaps are filled the same way. Each later scan is levelled to the earlier ones over the points they share. The console says how many points that was and how well they agree afterwards, with a `!!` warning when there are fewer than 3 or they differ by more than 0.03 mm (a weak seam), or when a scan shares none. Used automatically for probes that can't do a continuous scan.
+- **`continuous`** (default, scanning probes): one scan of the whole bed. Rows near the obstacles get shorter to squeeze between them, and the few points the probe can't reach are filled in (see below). Which probes can do it: see [Which mesh your probe gets](#which-mesh-your-probe-gets).
+- **`multi`**: several rectangular meshes, each clear of the zones, stitched into one, then the gaps are filled the same way. Each later scan is levelled to the earlier ones over the points they share. The console says how many points that was and how well they agree afterwards, with a `!!` warning when there are fewer than 3 or they differ by more than 0.03 mm (a weak seam), or when a scan shares none. Used automatically when a continuous scan isn't possible.
 - **`single`**: one plain rectangle, the largest the probe can reach without entering a zone. No filling.
 
 **Filling the unreachable points.** Each one gets a surface fitted to its 20 nearest measured points: a plane, or a gentle curve on a coarse mesh where those points are spread over more than 40 mm. The value is kept within the measured range. In tests that hid corner-shaped patches of a real 51 × 71 mesh (and the same mesh thinned to 26 × 36, 17 × 24 and 11 × 15) and filled them back in, the typical error was 5-8 µm and the worst 40-75 µm. Filled points are still a guess, so the KRAP page leaves them out of its numbers.
+
+## Which mesh your probe gets
+
+| Probe, and how it's asked to mesh | Full-bed mesh |
+|---|---|
+| Beacon, its own proximity scan | `continuous` |
+| Beacon with `PROBE_METHOD=contact` | `multi` (stitched) |
+| A probe using the `rapid_scan` mesh method (`METHOD=rapid_scan`), on Klipper or Kalico | `continuous` |
+| eddy-ng on mainline Klipper, with eddy-ng's `bed_mesh.py` patch (its `install.sh` makes it) | `continuous` |
+| A `rapid_scan` request that `bed_mesh` would turn down, such as eddy-ng on mainline Klipper without the patch | stitched from several scans, or the largest clear area when only one scan fits. KRAP says so once per Klipper session, with a hint to run eddy-ng's `install.sh` when that's the cause. |
+| Any other probe | `multi` (stitched) |
+
+That's with the default `full_mesh: continuous`. Setting `full_mesh` to `multi` or `single` in `[krap]` gets you that mode instead. Every fallback is slower, but it stays out of the zones.
 
 ## Scanning around obstacles
 

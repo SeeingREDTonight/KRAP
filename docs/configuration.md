@@ -4,41 +4,11 @@ Everything lives in `krap/krap.cfg`. Every `[krap]` option is optional.
 
 **One folder for everything KRAP.** KRAP keeps all its files in the `krap/` folder next to `krap.cfg`: the QGL and mesh logs (`krap_qgl.json`, `krap_mesh.json`) and the slicer and CAD exports. Nothing ends up loose in your config folder. Files left loose by older versions are moved in at startup (never over a file that's already there). `data_folder:` in `[krap]` changes the folder; it's relative to the config folder.
 
+Every option, with what it does and its default, is in [`config/krap.cfg`](../config/krap.cfg), the file the installer copies to `krap/krap.cfg`. The ones you're most likely to touch are `margin` (mm added around every zone), `full_mesh` (see [Bed mesh](bed-mesh.md)), `bed_min`/`bed_max` (below) and `homing_clearance` (see [Homing](homing.md)).
+
+A red zone is one section per obstacle:
+
 ```ini
-[krap]
-#enabled: True            # master switch (KRAP_SET ENABLE=0/1 at runtime)
-#margin: 0                # mm added around every zone
-#require_homed: xy        # zones are enforced once these axes are homed
-#                           (or once the axes a zone limits are: a Z-only zone needs Z)
-#override_bed_mesh: True  # BED_MESH_CALIBRATE from anywhere goes through KRAP
-#full_mesh: continuous    # continuous | multi | single (see Bed mesh)
-#max_scans: 4             # most scans a multi mesh may use
-#mesh_accel: 0            # acceleration for BED_MESH_CALIBRATE only, put back after (0 = leave it)
-#mesh_max_age: 0          # hours; check a mesh loaded with BED_MESH_PROFILE LOAD
-#mesh_max_temp_diff: 0    # bed C; ...or made at a different bed temperature (0 = off)
-#mesh_stale_action: warn  # warn, error (stop the macro) or rescan
-#qgl_log: False           # log QGL runs (needed to learn the gantry corners)
-#qgl_data_file:           # where the QGL log is kept (default: krap/krap_qgl.json)
-#resonance_z: 20          # Z for [resonance_tester] probe_points: krap
-#homing_clearance: refuse     # refuse | move
-#homing_clearance_axes:       # move mode only, and required there: the one axis (x or y)
-#                             # whose home first moves the other axis clear
-#homing_z_hop:                # move mode: lift to this Z first if lower
-#                             # (default: [safe_z_home] z_hop if set, else
-#                             # [beacon] home_z_hop if Beacon homes and sets it,
-#                             # else 10)
-
-# Planner
-#bed_min: 0,0             # bed corners in machine coordinates
-#bed_max: 337,347         #   (default: the X/Y travel limits)
-#probe_inset: 5           # keep the probe this far inside the bed edge
-#probe_offset: 0,29.5     # default: read from your probe section
-#mesh_direction: x        # default: [beacon] mesh_main_direction
-#mesh_overscan: 1         # default: [beacon] mesh_overscan
-#mesh_spacing: 5.2,3.9    # mm between points; default: from probe_count.
-                          #   PROBE_COUNT= on the command still wins
-#adaptive_margin: 5       # KRAP_MESH ADAPTIVE=1 margin around objects
-
 [krap_redzone front_left]
 x_max: 19
 y_max: 27

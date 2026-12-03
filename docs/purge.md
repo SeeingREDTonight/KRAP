@@ -47,7 +47,7 @@ The line puts down `line_extrusion` mm of filament per mm (1.0). The squiggle's 
 
 `svg` draws every outline in the file (paths, polygons, circles, rectangles and so on, with transforms), scaled so its largest side is `svg_size` mm. That's how to purge a printer logo: export it as an SVG and point `svg_file` at it.
 
-`excit3d` is built in, so it needs no file. It's drawn in a set order so the detail comes out clean: the swoosh first, as one thick line (as wide as the swoosh plus a line, about 0.9 mm at 30 mm, drawn slower so the flow stays the same) from its right end to the left, which is where the hotend finishes priming; then the nozzle, which starts right where the swoosh ends; then the lettering in reading order, E x c i t 3 D. The swoosh still touches the letters, as it does in the logo. Logos always stay the right way up (it only turns if you give `DIRECTION=`).
+`excit3d` is built in, so it needs no file. It draws the swoosh first, as one thick line that finishes priming the hotend, then the nozzle and the lettering. Logos stay the right way up unless you give `DIRECTION=`.
 
 `krap_3d` stands about 2.5 mm off the bed and takes about 2.5 seconds at a 12 mm³/s flow rate. The plastic decides its exact shape, so every pile is a little different. It's placed like any other purge, away from the print, and afterwards KRAP lifts straight up to snap it off the nozzle instead of wiping.
 
