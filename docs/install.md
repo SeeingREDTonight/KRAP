@@ -31,6 +31,7 @@ What it asks first:
 - whether to add `[include krap/krap.cfg]` as the first line of `printer.cfg`. Your old file is kept as `printer.cfg.before-krap`;
 - whether to move a `krap.cfg` left loose in the config folder by an older install into `krap/`, updating the include (backup: `printer.cfg.before-krap-folder`);
 - whether to add KRAP to Moonraker's update manager;
+- whether to put the [OrcaSlicer helper plugin](slicer-export.md#pull-the-zones-into-orca-optional) in `krap/`, so you can download it from Mainsail;
 - whether to restart Klipper and Moonraker.
 
 Re-running it is safe, and fixes broken links. If your folders aren't in the usual places, tell it where they are:

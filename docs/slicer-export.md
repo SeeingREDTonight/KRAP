@@ -26,3 +26,27 @@ How zones are exported:
 Slicers in the PrusaSlicer family (PrusaSlicer, SuperSlicer, preFlight) have no separate keep-out feature, so the bed shape does that job there (tested in preFlight: a model placed in a notch won't slice).
 
 Orca doesn't check moves inside firmware macros such as `PRINT_START`. That's still KRAP's job.
+
+## Pull the zones into Orca (optional)
+
+Copying and pasting gets old if your zones change. The OrcaSlicer helper plugin (OrcaSlicer 2.5.1 or newer) fetches the zones from the printer and keeps Orca's **Toolhead collision volumes** in step with them.
+
+**Install it:**
+
+1. Get `krap_orca.py`: say yes when `install.sh` offers it and download it from the `krap/` folder in Mainsail, or take it from [`orca/`](../orca/krap_orca.py) in this repo.
+2. In Orca, open the Plugins window, choose **Install plugin** and pick the file. Allow it to start a background thread when asked.
+
+**It runs by itself** when Orca starts, when you pick a printer, and whenever slicing starts. If the printer's address answers with KRAP, its zones go into the printer profile. A printer without KRAP is left alone, quietly. The first time, Orca asks whether the plugin may reach your printer: allow it, and the sync carries on.
+
+When the zones change, Orca shows a notice and the printer profile gets an unsaved change. Save the profile to keep them. If they already match, nothing happens.
+
+To sync by hand, or to see why it isn't working, run **Pull red zones from KRAP** in the Plugins window. To stop the automatic sync, set `auto_sync` to `false` in the plugin's **Config** tab.
+
+Good to know:
+
+- It finds the printer through the profile's print host. If that's empty or wrong, set `printer_url` (and `api_key`, if Moonraker needs one) in the plugin's **Config** tab.
+- It replaces the whole collision-volume list, so anything you typed in there yourself goes. Put every obstacle in KRAP instead.
+- With no enabled red zones, it leaves Orca's list alone.
+- It fills the shared list. If "Collision volume behavior" is set to individual per extruder, it stops and says so.
+- If Moonraker refuses the request, add your computer to `trusted_clients` in `moonraker.conf`, as for the KRAP page.
+- An automatic sync that fails shows a warning once, not on every slice.

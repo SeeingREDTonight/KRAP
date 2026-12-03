@@ -109,6 +109,7 @@ if [ "$MODE" = uninstall ]; then
     rm -f "$MDEST/krap_ui.py"
     exclude_del "$MOONRAKER_DIR" "moonraker/components/krap_ui.py"
     if [ -f "$CONFIG_DIR/.theme/navi.json" ]; then navi remove || true; fi
+    [ -L "$CONFIG_DIR/krap/krap_orca.py" ] && rm -f "$CONFIG_DIR/krap/krap_orca.py"
     grn "Links removed."
     info "Your config is untouched. Remove these yourself:"
     info "  [include krap/krap.cfg] in printer.cfg (and any 'krap' placeholders)"
@@ -210,6 +211,14 @@ fi
 # 6. Mainsail sidebar link
 if [ -d "$CONFIG_DIR" ]; then
     navi add && info "added the KRAP link to Mainsail's sidebar (.theme/navi.json)"
+fi
+
+# 7. Optional OrcaSlicer helper: Orca runs on your computer, so this only
+#    puts the plugin where Mainsail's file manager can download it.
+if [ -d "$KDIR" ] && [ ! -e "$KDIR/krap_orca.py" ] && \
+        ask "Add the OrcaSlicer 2.5.1+ helper plugin (keeps Orca in sync with your red zones) to krap/ for download?"; then
+    ln -sfn "$SRC/orca/krap_orca.py" "$KDIR/krap_orca.py"
+    info "linked krap_orca.py into krap/: see docs/slicer-export.md to install it in Orca"
 fi
 
 grn "KRAP installed."
