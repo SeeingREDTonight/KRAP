@@ -634,8 +634,8 @@ def test_backstop_refuses_a_full_depth_bar_with_y_unhomed():
     k, p, th = homed_krap([copy.copy(BAR)], (0, 0, 5), homed="z")
     with pytest.raises(p.command_error) as e:
         p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[0]])
-    assert str(e.value).startswith("KRAP: homing X at Y0.00 would cross red zone 'bar'")
-    assert str(e.value).endswith("(the home was stopped, so the motors are off; home again)")
+    assert str(e.value) == ("KRAP: homing X would cross red zone 'bar' (X100.00..140.00 Z-..8.00), which"
+                            " spans all of Y (the home was stopped, so the motors are off; home again)")
     k, p, th = homed_krap([copy.copy(BAR)], (0, 0, 10), homed="z")
     p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[0]])
     assert k._xy_home_axis == 0                               # passed: the home goes on
@@ -647,3 +647,20 @@ def test_require_homed_xyz_judges_per_zone_while_z_is_unhomed():
     clip = box("clip", x=(60, 150), y=(200, None), z=(None, 5))   # limits Z: needs Z homed
     k, p, th = homed_krap([clip], (100, 100, 0), homed="xy", ini=ini)
     assert k._home_sweep(1, th.get_kinematics().rails[1], th.get_position(), "xy")[0] is None
+
+STOPPED = " (the home was stopped, so the motors are off; home again)"
+
+def test_refuse_text_for_a_zone_that_spans_the_other_axis():    # chat F8: no advice that can't work
+    span = "KRAP: homing X would cross red zone 'bar' (X100.00..140.00 Z-..8.00), which spans all of Y"
+    assert krap.refuse_text(krap.REFUSE_G28, 0, (0, 0, 5), BAR) == span
+    assert krap.refuse_text(krap.REFUSE_BACKSTOP, 0, (0, 0, 5), BAR) == span + STOPPED
+    strip = box("strip", y=(100, 120))                        # homing Y: spans all of X
+    assert krap.refuse_text(krap.REFUSE_G28, 1, (50, 0, 0), strip) == (
+        "KRAP: homing Y would cross red zone 'strip' (Y100.00..120.00), which spans all of X")
+
+def test_refuse_text_for_a_zone_bounded_on_the_other_axis_is_unchanged():
+    post = box("post", x=(100, 140), y=(200, None))           # one-sided on Y still bounds it
+    old = ("KRAP: homing X at Y150.00 would cross red zone 'post' (Y200.00..-); move Y out of that range"
+           " first, or set homing_clearance: move with homing_clearance_axes: x")
+    assert krap.refuse_text(krap.REFUSE_G28, 0, (0, 150, 5), post) == old
+    assert krap.refuse_text(krap.REFUSE_BACKSTOP, 0, (0, 150, 5), post) == old + STOPPED

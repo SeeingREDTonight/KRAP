@@ -191,9 +191,12 @@ CASES = [
     # Per zone, as the move check: a zone counts once the axes it limits are
     # homed. [homing_override] marks Z homed and lifts Z, then homes X with Y
     # unknown; the full-depth bar doesn't limit Y, so X's home is judged
-    # against it from its travel limit (X250)
+    # against it from its travel limit (X250). The bar spans all of Y, so
+    # the refusal gives no "move Y" advice
     ("perzone_override_low", "cases/override_low_bar.cfg", ["G28"],
-     ("fail", "(the home was stopped, so the motors are off; home again)")),
+     ("fail", "KRAP: homing X would cross red zone 'bar' (X100.00..140.00"
+      " Z-..8.00), which spans all of Y (the home was stopped, so the motors"
+      " are off; home again)")),
     ("perzone_override_high", "cases/override_high_bar.cfg", ["G28"],
      "pass"),
 ]
