@@ -246,10 +246,12 @@ POST_HOME_INSIDE = ("KRAP: %s ends its home at %s%.2f, inside red zone '%s'"
                     " (%s); check the zone's bounds and [krap] margin")
 # The same two with Z homed and a zone with a top (z_max): the hit was at
 # the current Z, below that top, so lifting Z clears it and the bounds can
-# be right. B, B, predicted, A, zone, zone's B range, top (margin included)
+# be right. Used only when the top is within Z's travel. B, B, predicted, A,
+# zone, zone's B range, B, face target, A, top (margin included)
 COLD_BLOCKED_LOW = ("KRAP: %s ends its home at %s%.2f, and homing %s from"
-                    " there would cross red zone '%s' (%s); lift Z to Z%.2f"
-                    " or higher first")
+                    " there would cross red zone '%s' (%s); home %s, move it"
+                    " to %.2f, then home %s, or lift Z to Z%.2f or higher"
+                    " first")
 # B, B, predicted, zone, zone's B range, top (margin included)
 POST_HOME_INSIDE_LOW = ("KRAP: %s ends its home at %s%.2f, inside red zone"
                         " '%s' (%s); lift Z to Z%.2f or higher first")
@@ -2597,6 +2599,16 @@ class KRAP:
             return zone.hi[b_axis]
         return zone.lo[b_axis]
 
+    def _lift_top(self, zone, homed):
+        """The zone's top when lifting Z can clear it (Z homed, the top
+        finite and within Z's travel), else None: the advice then isn't
+        'lift Z', which couldn't work."""
+        top = zone.hi[2]
+        if ("z" in homed and math.isfinite(top)
+                and top <= self.machine.z_travel[1]):
+            return top
+        return None
+
     def _g28_clearance(self, gcmd, a, b, kind, pos, homed):
         """homing_clearance: move, for a G28 that homes the clearance axis
         a, with b the other of X/Y and kind from g28_plan. Refuses with a
@@ -2627,18 +2639,19 @@ class KRAP:
                 raise err(refuse_text(REFUSE_G28, a, at, zone))
             # Z homed: the hit was at the current Z, below a top if the
             # zone has one, and lifting Z clears it
-            top = zone.hi[2] if "z" in homed else INF
+            top = self._lift_top(zone, homed)
             face = self._clearance_target(b, rail_b, zone)
             lo, hi = rail_b.get_range()
             if not lo <= face <= hi:        # beyond travel, or open (inf)
-                if math.isfinite(top):
+                if top is not None:
                     raise err(POST_HOME_INSIDE_LOW % (
                         B, B, at[b], zone.name, fmt_range(zone, b), top))
                 raise err(POST_HOME_INSIDE % (B, B, at[b], zone.name,
                                               fmt_range(zone, b)))
-            if math.isfinite(top):
+            if top is not None:
                 raise err(COLD_BLOCKED_LOW % (B, B, at[b], A, zone.name,
-                                              fmt_range(zone, b), top))
+                                              fmt_range(zone, b), B, face, A,
+                                              top))
             raise err(COLD_BLOCKED % (B, B, at[b], A, zone.name,
                                       fmt_range(zone, b), B, face, A))
         # "known": b was homed before this G28 and doesn't home before a.
@@ -2653,10 +2666,11 @@ class KRAP:
             raise err(refuse_text(REFUSE_G28, a, pos, zone))
         post = self._predict_post_home(rail_b)
         if zone.lo[b] < post < zone.hi[b]:
-            if "z" in homed and math.isfinite(zone.hi[2]):
+            top = self._lift_top(zone, homed)
+            if top is not None:
                 # the hit was at the current Z, below the zone's top
                 raise err(POST_HOME_INSIDE_LOW % (
-                    B, B, post, zone.name, fmt_range(zone, b), zone.hi[2]))
+                    B, B, post, zone.name, fmt_range(zone, b), top))
             raise err(POST_HOME_INSIDE % (B, B, post, zone.name,
                                           fmt_range(zone, b)))
         target = self._clearance_target(b, rail_b, zone)
