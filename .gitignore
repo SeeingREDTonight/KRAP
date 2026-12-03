@@ -1,2 +1,7 @@
 __pycache__/
 *.pyc
+
+# harness test suite: lives in the checkout, never committed (see CLAUDE.md)
+krap-tests/
+krap-tests.zip
+CLAUDE.md
