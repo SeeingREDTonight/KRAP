@@ -44,6 +44,7 @@ main{display:grid;grid-template-columns:minmax(0,1.6fr) minmax(300px,1fr);gap:16
 dl{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:0}
 dt{color:var(--ash)}dd{margin:0;font-family:var(--mono);font-size:12.5px;text-align:right}
 .src{color:var(--ash);font-family:var(--body);font-size:11px}
+#machine dd{white-space:nowrap}
 pre{margin:0;background:var(--abyss);border:1px solid var(--shadow);border-radius:6px;padding:10px;font-family:var(--mono);font-size:12px;color:var(--ghost);overflow:auto}
 .snip{position:relative;margin-top:8px}
 .snip button{position:absolute;top:6px;right:6px}
@@ -470,13 +471,13 @@ function renderSide() {
   $("machine").innerHTML = `
     <dt>Travel</dt><dd>${rectTxt(S.travel)}</dd>
     <dt>Bed ${S.bed_defined ? "" : '<span class="src">(= travel)</span>'}</dt><dd>${rectTxt(S.bed)}</dd>
-    <dt>Probe offset <span class="src">${esc(S.probe_offset_source || "")}</span></dt><dd>X ${f(off[0])} · Y ${f(off[1])}</dd>
+    <dt>Probe offset</dt><dd>X ${f(off[0])} · Y ${f(off[1])}</dd>
     <dt>Probe inset</dt><dd>${f(S.probe_inset, 1)} mm</dd>
-    <dt>Scan <span class="src">${esc(S.scan_source || "")}</span></dt><dd>along ${(S.scan_direction || "?").toUpperCase()} · overscan ${f(S.scan_overscan, 1)}</dd>
+    <dt>Scan</dt><dd>along ${(S.scan_direction || "?").toUpperCase()} · overscan ${f(S.scan_overscan, 1)}</dd>
     <dt>Probe reach</dt><dd>${rectTxt(S.probe_reach)}</dd>
-    <dt>Z home, probe <span class="src">[beacon] home_xy_position · zero_reference_position</span></dt><dd>${S.home_probe_xy ? `X ${f(S.home_probe_xy[0])} · Y ${f(S.home_probe_xy[1])}` : "no safe spot"}</dd>
-      <dt>Z home, nozzle <span class="src">[safe_z_home] home_xy_position</span></dt><dd>${S.home_xy ? `X ${f(S.home_xy[0])} · Y ${f(S.home_xy[1])}` : "no safe spot"}</dd>
-    <dt>Resonance <span class="src">probe_points</span></dt><dd>${S.resonance_xy ? `X ${f(S.resonance_xy[0])} · Y ${f(S.resonance_xy[1])}` : "no safe spot"}</dd>`;
+    <dt>Z home, probe</dt><dd>${S.home_probe_xy ? `X ${f(S.home_probe_xy[0])} · Y ${f(S.home_probe_xy[1])}` : "no safe spot"}</dd>
+    <dt>Z home, nozzle</dt><dd>${S.home_xy ? `X ${f(S.home_xy[0])} · Y ${f(S.home_xy[1])}` : "no safe spot"}</dd>
+    <dt>Resonance</dt><dd>${S.resonance_xy ? `X ${f(S.resonance_xy[0])} · Y ${f(S.resonance_xy[1])}` : "no safe spot"}</dd>`;
 
   const lm = S.last_mesh;
   $("meshInfo").innerHTML = `

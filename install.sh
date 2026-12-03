@@ -213,5 +213,5 @@ if [ -d "$CONFIG_DIR" ]; then
 fi
 
 grn "KRAP installed."
-info "Next: measure your red zones (see README) and add them to krap/krap.cfg."
+info "Next: measure your red zones (see docs/red-zones.md) and add them to krap/krap.cfg."
 restart_services
