@@ -50,7 +50,7 @@ else
     KDEST="$KLIPPER_DIR/klippy/extras"; FLAVOUR="Klipper"
 fi
 MDEST="$MOONRAKER_DIR/moonraker/components"
-KFILES=(krap.py krap_redzone.py krap_purge.py)
+KFILES=(krap.py krap_redzone.py krap_purge.py krap_lab.py)
 
 exclude_add() {   # repo pattern: keep our links out of that repo's git status
     local ex="$1/.git/info/exclude"
