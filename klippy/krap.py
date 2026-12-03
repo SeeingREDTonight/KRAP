@@ -1,8 +1,10 @@
 # KRAP - Klipper Red-zone Aware Purge
 #
-# Red zones (keep-out zones): every kinematic move the toolhead accepts is
-# checked against the configured [krap_redzone] boxes, and a move whose path
-# would enter one is refused before it is queued.
+# Red zones (keep-out zones): every kinematic move the toolhead accepts,
+# except the passes of an X/Y home, is checked against the configured
+# [krap_redzone] boxes, and a move whose path would enter one is refused
+# before it is queued. X/Y homes are checked on their own: at G28, before
+# anything moves, and at homing:home_rails_begin, inside the home.
 #
 # Planner: from the config (stepper travel, bed limits, probe offset, scan
 # settings and red zones) it works out
@@ -15,7 +17,12 @@
 #
 # Works on mainline Klipper and Kalico: it uses the config wrapper,
 # printer.lookup_object(), object get_status(), the toolhead's kinematics
-# object and Move.move_error(), and imports nothing from klippy itself.
+# object and Move.move_error(), toolhead.drip_move() and the homing events,
+# gcode.register_command() to wrap G28 (or the command a G28 macro
+# renamed), the toolhead's get_position(), manual_move() and wait_moves(),
+# the kinematics rails' get_homing_info(), get_range() and get_name(), and
+# the attributes of [homing_override] (in_script, axes) and [gcode_macro]
+# (alias, rename_existing), and imports nothing from klippy itself.
 #
 # Copyright (C) 2026 SeeingREDTonight (Red)
 #
@@ -152,6 +159,151 @@ def find_hit(zones, start, end, naxes=3):
         if zone.enabled and zone.blocks(start, end, naxes):
             return zone
     return None
+
+
+def limited_axes(zone):
+    """The axes a zone limits, as "xyz" letters: those with a configured
+    bound (before margin), counted as KRAP._homed counts them."""
+    return "".join(a for i, a in enumerate(AXES)
+                   if zone.cfg_lo[i] != -INF or zone.cfg_hi[i] != INF)
+
+
+def sweep_hit(zones, axis, a_start, a_end, pos, use_z, far_limit=None,
+              lift_z=None):
+    """The first zone a homing sweep along `axis` (0 or 1) from a_start to
+    a_end crosses; the other coordinates come from pos = (x, y, z). Judged
+    in 3D when use_z, else in X/Y. far_limit is the travel-limit start,
+    given only when the axis is unhomed: a zone face at or beyond it is
+    treated as open, since the real start is somewhere short of it.
+    Without use_z, lift_z (the nozzle is at least that high) judges in 3D
+    at lift_z with every zone reaching down: only a top above it blocks."""
+    lifted = not use_z and lift_z is not None
+    naxes = 3 if use_z or lifted else 2
+    start, end = list(pos[:3]), list(pos[:3])
+    if lifted:
+        start[2] = end[2] = lift_z
+    start[axis], end[axis] = a_start, a_end
+    for z in zones:
+        lo, hi = list(z.lo), list(z.hi)
+        if lifted:
+            lo[2] = -INF
+        if far_limit is not None:
+            if a_start <= a_end and lo[axis] <= far_limit:
+                lo[axis] = -INF
+            elif a_start > a_end and hi[axis] >= far_limit:
+                hi[axis] = INF
+        # z.lo/z.hi already include the margin; Box() takes them as is
+        if Box(z.name, lo, hi).blocks(start, end, naxes):
+            return z
+    return None
+
+
+def fmt_range(zone, axis):
+    """A zone's range on one axis for a message, e.g. X60.00..150.00."""
+    def fmt(v):
+        return "-" if v in (INF, -INF) else "%.2f" % v
+    return "%s%s..%s" % (AXES[axis].upper(), fmt(zone.lo[axis]),
+                         fmt(zone.hi[axis]))
+
+
+# A home refused at G28 or by the backstop inside the home (homing A, at
+# B's position): A, B, B position, zone, zone's B range, B, A lowercase
+REFUSE_G28 = ("KRAP: homing %s at %s%.2f would cross red zone '%s' (%s);"
+              " move %s out of that range first, or set homing_clearance:"
+              " move with homing_clearance_axes: %s")
+REFUSE_BACKSTOP = REFUSE_G28 + (" (the home was stopped, so the motors are"
+                                " off; home again)")
+# The same for a zone with no bound on B, which moving B can't clear: A,
+# zone, its bounded ranges (e.g. X100.00..140.00 Z-..8.00), B
+REFUSE_SPAN_G28 = ("KRAP: homing %s would cross red zone '%s' (%s), which"
+                   " spans all of %s")
+REFUSE_SPAN_BACKSTOP = REFUSE_SPAN_G28 + (" (the home was stopped, so the"
+                                          " motors are off; home again)")
+# Anything but a command_error inside the homing check: refuse (fail safe)
+FAULT = ("KRAP: the homing check failed (%s); homing refused. KRAP_SET"
+         " ENABLE=0 turns the red zones off")
+# homing_clearance: move, for a home of the clearance axis A with B the
+# other of X/Y. MOVED: B, from, to, A, zone
+MOVED = "KRAP: %s %.2f -> %.2f before homing %s (red zone '%s')"
+# B, target, A, A position, blocking zone, A
+MOVE_BLOCKED = ("KRAP: moving %s to %.2f at %s%.2f would cross red zone"
+                " '%s'; move %s out of that range first")
+# A, B, zone, B
+A_UNKNOWN = ("KRAP: %s is not homed, so moving %s could cross red zone '%s';"
+             " move %s by hand")
+# B, zone, A, B
+Z_UNKNOWN = ("KRAP: Z is not homed, so %s can't be moved clear of red zone"
+             " '%s' before homing %s; home Z, or move %s by hand")
+# B, A, B
+B_UNKNOWN = ("KRAP: home %s first; homing %s with %s unknown could cross a"
+             " red zone")
+# B, B, predicted, A, zone, zone's B range, B, face target, A
+COLD_BLOCKED = ("KRAP: %s ends its home at %s%.2f, and homing %s from there"
+                " would cross red zone '%s' (%s); home %s, move it to %.2f,"
+                " then home %s, or check the zone's bounds and [krap] margin")
+# B, B, predicted, zone, zone's B range
+POST_HOME_INSIDE = ("KRAP: %s ends its home at %s%.2f, inside red zone '%s'"
+                    " (%s); check the zone's bounds and [krap] margin")
+# The same two with Z homed and a zone with a top (z_max): the hit was at
+# the current Z, below that top, so lifting Z clears it and the bounds can
+# be right. Used only when the top is within Z's travel. B, B, predicted, A,
+# zone, zone's B range, B, face target, A, top (margin included)
+COLD_BLOCKED_LOW = ("KRAP: %s ends its home at %s%.2f, and homing %s from"
+                    " there would cross red zone '%s' (%s); home %s, move it"
+                    " to %.2f, then home %s, or lift Z to Z%.2f or higher"
+                    " first")
+# B, B, predicted, zone, zone's B range, top (margin included)
+POST_HOME_INSIDE_LOW = ("KRAP: %s ends its home at %s%.2f, inside red zone"
+                        " '%s' (%s); lift Z to Z%.2f or higher first")
+HOMING_CLEARANCE_SPEED = 100.   # mm/s, B's move (sunny's guard: F6000)
+HOMING_Z_HOP_SPEED = 15.        # mm/s, [safe_z_home]'s default z_hop_speed
+
+
+def refuse_text(template, axis, pos, zone):
+    """REFUSE_G28 or REFUSE_BACKSTOP for a home of axis (0 or 1) at pos;
+    REFUSE_SPAN_* instead when the zone has no bound on the other axis."""
+    b = 1 - axis
+    if zone.lo[b] == -INF and zone.hi[b] == INF:
+        span = (REFUSE_SPAN_BACKSTOP if template == REFUSE_BACKSTOP
+                else REFUSE_SPAN_G28)
+        ranges = " ".join(fmt_range(zone, i) for i in range(3)
+                          if (zone.lo[i], zone.hi[i]) != (-INF, INF))
+        return span % (AXES[axis].upper(), zone.name, ranges,
+                       AXES[b].upper())
+    return template % (AXES[axis].upper(), AXES[b].upper(), pos[b],
+                       zone.name, fmt_range(zone, b), AXES[b].upper(),
+                       AXES[axis])
+
+
+def g28_axes(gcmd):
+    """The axes a G28 homes, as a subset of "xyz": each one whose parameter
+    is present, with or without a value (G28 Y0 homes Y, as in Klipper),
+    or all three when none is."""
+    axes = "".join(a for a in AXES if gcmd.get(a.upper(), None) is not None)
+    return axes or AXES
+
+
+def g28_plan(axes, homed, home_y_first):
+    """[(A, B, kind)] for the X/Y axes a G28 of `axes` homes, in homing
+    order: X then Y, or Y then X with home_y_before_x ([safe_z_home], or
+    [beacon] when Beacon homes). B is the other of X/Y, and kind says what
+    is known of it at A's home: "earlier" (B homes before A in this G28),
+    "known" (B was homed before the G28 and doesn't home before A) or
+    "unknown"."""
+    plan, done = [], ""
+    for a in ((1, 0) if home_y_first else (0, 1)):
+        if AXES[a] not in axes:
+            continue
+        b = 1 - a
+        if AXES[b] in done:
+            kind = "earlier"
+        elif AXES[b] in homed:
+            kind = "known"
+        else:
+            kind = "unknown"
+        plan.append((a, b, kind))
+        done += AXES[a]
+    return plan
 
 
 # ---- planner geometry ----------------------------------------------------
@@ -1385,6 +1537,49 @@ class KRAP:
         # off by default: nothing is recorded unless the owner opts in
         self.qgl_log = config.getboolean("qgl_log", False)
         self.resonance_z = config.getfloat("resonance_z", 20., minval=0.)
+        # homing: refuse a home that would cross a red zone, or (move) first
+        # move the other axis clear; the axis whose home does the moving
+        self.homing_clearance = config.getchoice(
+            "homing_clearance", {"refuse": "refuse", "move": "move"},
+            "refuse")
+        axes = config.get("homing_clearance_axes", None)
+        axes = axes.strip().lower() if axes else None
+        if axes is None:
+            self.homing_axis = None
+        elif axes in ("x", "y"):
+            self.homing_axis = "xy".index(axes)
+        elif axes == "xy":
+            raise config.error(
+                "KRAP: homing_clearance_axes must be x or y; both would"
+                " refuse every cold G28, whose first axis always homes with"
+                " the other unknown")
+        else:
+            raise config.error(
+                "KRAP: homing_clearance_axes must be x or y, not '%s'" % axes)
+        if self.homing_clearance == "move" and self.homing_axis is None:
+            raise config.error(
+                "KRAP: homing_clearance: move needs homing_clearance_axes"
+                " (x or y): the axis whose home first moves the other axis"
+                " clear")
+        # [safe_z_home] and [beacon] are read, not registered: their values
+        # only set defaults. Beacon homes (its own G28) only with
+        # home_xy_position
+        szh = (config.getsection("safe_z_home")
+               if config.has_section("safe_z_home") else None)
+        bcn = (config.getsection("beacon")
+               if config.has_section("beacon") else None)
+        if bcn is not None and bcn.get("home_xy_position", None,
+                                       note_valid=False) is None:
+            bcn = None
+        lift = (szh.getfloat("z_hop", None, note_valid=False)
+                if szh is not None else None)
+        if lift is None and bcn is not None:
+            lift = bcn.getfloat("home_z_hop", None, note_valid=False)
+        self.homing_z_hop = config.getfloat(
+            "homing_z_hop", 10.0 if lift is None else lift, minval=0.)
+        self.home_y_first = any(
+            s.getboolean("home_y_before_x", False, note_valid=False)
+            for s in (szh, bcn) if s is not None)
         self.print_stats = None
         self._probing = 0               # >0 while KRAP runs a mesh or QGL
         self._probing_wrapped = set()
@@ -1430,6 +1625,19 @@ class KRAP:
         self.zones = {}
         self.toolhead = None
         self.kin = None
+        # homing backstop: the axis (0 or 1) of the X/Y home under way, a
+        # depth >0 while one of its passes runs (exempt from the move
+        # check), and the main kinematics' X and Y rails
+        self._xy_home_axis = None
+        self._exempt_depth = 0
+        self._homing_supported = False
+        self._xy_rails = ()
+        # the check at G28: the command wrapped and its original handler;
+        # the z_hop of safe_z_home or Beacon's homing while a G28 that will
+        # lift by it runs, else None (_krap_g28)
+        self._g28_name = None
+        self._g28_orig = None
+        self._lift_z = None
         self.plan = {}
         # the same plan unrounded, for KRAP_CALC's printout
         self._plan_parts = None
@@ -1618,6 +1826,8 @@ class KRAP:
             self._wrap_qgl()
         if any(z.probing == "allow" for z in self.zones.values()):
             self._wrap_probing("QUAD_GANTRY_LEVEL")
+        if self.zones:
+            self._wrap_g28()
         self.print_stats = self.printer.lookup_object("print_stats", None)
         if self.print_stats is None and any(
                 z.enforce == "printing" for z in self.zones.values()):
@@ -1990,6 +2200,22 @@ class KRAP:
             logging.exception("KRAP: could not read print_stats")
             return True                     # fail safe: enforce
 
+    def _homing_zones(self):
+        """Enabled zones that apply to a home now. Ignores "probing":
+        homing isn't a mesh."""
+        guard = None
+        out = []
+        for z in self.zones.values():
+            if not z.enabled:
+                continue
+            if z.enforce != "always":
+                if guard is None:
+                    guard = self._printing_guard()
+                if not guard:
+                    continue
+            out.append(z)
+        return out
+
     def _active_hit(self, start, end, accept=None):
         """(zone, None) for the zone a move would be blocked by now, or
         (None, zone) when only a printing-only zone that is off is hit.
@@ -2020,6 +2246,7 @@ class KRAP:
             raise self.printer.config_error(
                 "KRAP: kinematics has no check_move(); this Klipper/Kalico"
                 " version is not supported")
+        self._setup_homing(kin)
         if getattr(orig, "_krap_wrapped", False):
             self.kin = kin
             return
@@ -2055,6 +2282,16 @@ class KRAP:
         return bool(limited) and all(a in homed for a in limited)
 
     def _check_move(self, move):
+        # a pass of an X/Y home starts from a forced position the toolhead
+        # isn't at: skipped. The backstop at home_rails_begin judges only
+        # the first pass, against the zones that count then (_home_sweep:
+        # all once every require_homed axis but the one homing is homed,
+        # else each zone whose limited axes other than the one homing
+        # are); a later pass runs back
+        # along the retract, which is checked. (The kinematics' own check
+        # still runs after this one.)
+        if self._exempt_depth > 0:
+            return
         if not self.enabled or not self.zones:
             return
         # Positions are meaningless until the axes are homed; the homed
@@ -2064,6 +2301,433 @@ class KRAP:
         if zone is None:
             return
         raise move.move_error("KRAP: move enters red zone '%s'" % zone.name)
+
+    # ---- homing: the backstop inside the home -----------------------------
+    def _setup_homing(self, kin):
+        """Hook the homing events; with zones configured, also wrap the
+        toolhead's drip_move so the passes of an X/Y home skip the move
+        check. With no zones nothing is wrapped and the handlers do
+        nothing."""
+        rails = getattr(kin, "rails", None)
+        xy = None
+        if isinstance(rails, (list, tuple)) and len(rails) >= 2:
+            try:
+                if (rails[0].get_name() == "stepper_x"
+                        and rails[1].get_name() == "stepper_y"):
+                    xy = (rails[0], rails[1])
+            except Exception:
+                logging.exception("KRAP: could not read the kinematics' rails")
+        if xy is not None:
+            self._xy_rails, self._homing_supported = xy, True
+        else:
+            logging.info("KRAP: homing checks off: the kinematics' first two"
+                         " rails aren't stepper_x and stepper_y (%s)",
+                         type(kin).__name__)
+        reg = self.printer.register_event_handler
+        reg("homing:home_rails_begin", self._on_home_rails_begin)
+        reg("homing:home_rails_end", self._on_home_rails_end)
+        reg("stepper_enable:motor_off", self._on_motor_off)
+        if not self.zones or not self._homing_supported:
+            return
+        orig = getattr(self.toolhead, "drip_move", None)
+        if not callable(orig):
+            logging.info("KRAP: toolhead has no drip_move(); X/Y homing"
+                         " passes keep the move check")
+            return
+        if getattr(orig, "_krap_wrapped", False):
+            return
+
+        def krap_drip_move(*args, **kwargs):
+            newpos = args[0] if args else kwargs.get("newpos")
+            if not self._homing_pass(newpos):
+                return orig(*args, **kwargs)
+            self._exempt_depth += 1
+            try:
+                return orig(*args, **kwargs)
+            finally:
+                self._exempt_depth -= 1
+
+        krap_drip_move._krap_wrapped = True
+        # Instance attribute, as for check_move: homing.py's
+        # self.toolhead.drip_move(...) now comes here first.
+        self.toolhead.drip_move = krap_drip_move
+
+    def _homing_pass(self, newpos):
+        """True for a drip move that is a pass of the X/Y home under way:
+        it moves that axis and no other. A stale axis can only exempt a
+        drip along that axis alone; _xy_home_axis is cleared by begin, end,
+        motor_off and the G28 finally."""
+        axis = self._xy_home_axis
+        if axis is None or newpos is None:
+            return False
+        try:
+            cur = self.toolhead.get_position()
+            for i in range(3):
+                moved = abs(newpos[i] - cur[i]) > 1e-6     # mm: float noise
+                if moved != (i == axis):
+                    return False
+            return True
+        except Exception:
+            logging.exception("KRAP: could not read a drip move")
+            return False                    # fail safe: keep the check
+
+    def _home_sweep(self, axis, rail, pos, homed, lift_z=None):
+        """(zone, a_start, a_end) for a home of X or Y (axis 0 or 1): the
+        zone its sweep from its start to its endstop would cross, or None.
+        The start is the real position if the axis is homed, else its
+        travel limit away from the endstop. Every zone counts once every
+        require_homed axis but this one is in homed (homed_axes); before
+        that, as in the move check (_homed), only a zone whose limited axes
+        other than this one are all homed (None if there is none). With Z
+        homed it is judged at pos's Z; without, at lift_z (the G28's lift,
+        _g28_lift_z; see sweep_hit) if given, else with every zone full
+        height."""
+        info = rail.get_homing_info()
+        a_end = info.position_endstop
+        far_limit = None
+        if AXES[axis] in homed:
+            a_start = pos[axis]
+        else:
+            lo, hi = rail.get_range()
+            a_start = far_limit = lo if info.positive_dir else hi
+        zones = self._homing_zones()
+        if not (set(self.require_homed) - {AXES[axis]}) <= set(homed):
+            # the axis homing counts as homed: the home marks it so at its
+            # forced start, which is what the move check sees in the pass
+            zones = [z for z in zones
+                     if set(limited_axes(z)) - {AXES[axis]} <= set(homed)]
+            if not zones:
+                return None, a_start, a_end
+        zone = sweep_hit(zones, axis, a_start, a_end, pos,
+                         "z" in homed, far_limit,
+                         None if "z" in homed else lift_z)
+        return zone, a_start, a_end
+
+    def _on_home_rails_begin(self, homing_state, rails):
+        """The backstop: refuse a home of the main kinematics' X or Y rail
+        (matched by identity) whose sweep would cross a zone. Raising here
+        fails the home, and klippy then turns the motors off. Z rails and
+        other modules' rails are ignored."""
+        self._xy_home_axis = None           # first, whatever follows
+        if not self.enabled or not self.zones or not self._homing_supported:
+            return
+        axis = None
+        try:
+            for rail in rails:
+                a = None
+                for i, xy in enumerate(self._xy_rails):
+                    if rail is xy:
+                        a = i
+                if a is None:
+                    continue
+                pos = self.toolhead.get_position()
+                homed = self.kin.get_status(
+                    self.reactor.monotonic())["homed_axes"]
+                # the G28's lift (safe_z_home's or Beacon's) only if it
+                # happened and nothing has moved Z since (Beacon's
+                # home_gcode_pre_* hooks run after it): Z still unhomed, at
+                # the lift Z
+                lift_z = self._lift_z
+                if (lift_z is None or "z" in homed
+                        or not abs(pos[2] - lift_z) <= 1e-6):  # NaN: dropped
+                    lift_z = None
+                zone, _start, _end = self._home_sweep(a, rail, pos, homed,
+                                                      lift_z=lift_z)
+                if zone is not None:
+                    raise self.printer.command_error(
+                        refuse_text(REFUSE_BACKSTOP, a, pos, zone))
+                axis = a
+        except self.printer.command_error:
+            raise
+        except Exception as e:
+            # only a command_error may leave here: klippy shuts down on
+            # anything else
+            logging.exception("KRAP: the homing check failed")
+            raise self.printer.command_error(
+                FAULT % (str(e) or type(e).__name__,))
+        self._xy_home_axis = axis
+
+    def _on_home_rails_end(self, *args):
+        self._xy_home_axis = None
+
+    def _on_motor_off(self, *args):
+        # any arguments: some forks send print_time, mainline and Kalico none
+        self._xy_home_axis = None
+
+    # ---- homing: the check at G28, before anything moves -----------------
+    def _wrap_g28(self):
+        """Wrap the command whose every call reaches the homing code, so a
+        home is judged with the positions it starts from: G28 itself, or
+        the command a [gcode_macro G28] renamed with rename_existing (the
+        macro calls it). Under [homing_override] that is G28 too: the
+        override's script sends its G28s back through it (_g28_check).
+        Done at klippy:ready, after rename macros (klippy:connect) and
+        safe_z_home and homing_override (config load) have taken G28."""
+        if self._g28_name is not None:
+            return
+        name = "G28"
+        for _n, obj in self.printer.lookup_objects("gcode_macro"):
+            renamed = getattr(obj, "rename_existing", None)
+            if getattr(obj, "alias", None) == "G28" and renamed is not None:
+                name = renamed.upper()
+        desc = getattr(self.gcode, "gcode_help", {}).get(name)
+        orig = self.gcode.register_command(name, None)
+        if orig is None:
+            logging.info("KRAP: no %s to wrap; homes are checked inside the"
+                         " home only", name)
+            return
+        self._g28_orig, self._g28_name = orig, name
+        self.gcode.register_command(name, self._krap_g28, desc=desc)
+        logging.info("KRAP: %s checks homes against the red zones", name)
+
+    def _krap_g28(self, gcmd):
+        # KRAP's handler for G28 (or the command a G28 macro renamed). A
+        # comment, not a docstring: Kalico would take a docstring as the
+        # command's help text.
+        prev = self._lift_z
+        try:
+            # A': safe_z_home or Beacon's homing sets Z to 0 and lifts it by
+            # z_hop before X/Y home, so low zones are judged at that lift; a
+            # Z left over from before the motors went off is never trusted
+            self._lift_z = self._g28_lift_z()
+            self._g28_check(gcmd)
+            self._g28_orig(gcmd)
+        finally:
+            self._lift_z = prev
+            # no X/Y home outlives its G28, failed or not
+            self._xy_home_axis = None
+
+    def _g28_lift_z(self):
+        """The lifter's z_hop if the command KRAP wraps is the G28 of a
+        known lifter, safe_z_home or Beacon's homing helper ([beacon]
+        home_xy_position), and it will lift Z (z_hop above 0, Z not homed
+        now), else None: every zone then counts as full height while Z
+        isn't homed."""
+        try:
+            # a plain function has no __self__; a rename macro's renamed
+            # command is the lifter's handler itself
+            owner = getattr(self._g28_orig, "__self__", None)
+            beacon = self.printer.lookup_object("beacon", None)
+            lifters = (self.printer.lookup_object("safe_z_home", None),
+                       getattr(beacon, "homing_helper", None))
+            if owner is None or not any(owner is o for o in lifters):
+                return None
+            z = getattr(owner, "z_hop", 0.)
+            # any float is accepted there: below 0 lowers Z, 0 doesn't lift
+            if not (isinstance(z, (int, float)) and math.isfinite(z)
+                    and z > 0):
+                return None
+            homed = self.kin.get_status(self.reactor.monotonic())["homed_axes"]
+            if "z" in homed:
+                return None
+            return float(z)
+        except Exception:
+            logging.exception("KRAP: could not read the G28's z_hop")
+            return None                     # full height: the safe side
+
+    def _g28_check(self, gcmd):
+        """Refuse a G28 before anything moves when an axis it homes would
+        sweep through a red zone at the other axis's known position. An
+        axis whose cross axis homes earlier in this G28 is left to the
+        backstop inside the home (_on_home_rails_begin). So is one whose
+        cross axis isn't homed: the backstop judges it only against the
+        zones whose limited axes are homed, which leaves out every zone
+        that limits the cross axis (_home_sweep). In move mode the
+        clearance axis goes to _g28_clearance instead."""
+        if not self.enabled or not self._homing_supported:
+            return
+        try:
+            override = self.printer.lookup_object("homing_override", None)
+            # an outer G28 that [homing_override] runs its script for (no
+            # axis named, or one of its axes): not judged here; the G28s
+            # its script sends come back through here with in_script set.
+            # Without in_script, every G28 is judged.
+            if override is not None and not getattr(override, "in_script",
+                                                    True):
+                named = [a for a in "XYZ" if gcmd.get(a, None) is not None]
+                ov_axes = str(getattr(override, "axes", "XYZ")).upper()
+                if not named or any(a in ov_axes for a in named):
+                    return
+            pos = self.toolhead.get_position()
+            homed = self.kin.get_status(self.reactor.monotonic())["homed_axes"]
+            for a, b, kind in g28_plan(g28_axes(gcmd), homed,
+                                       self.home_y_first):
+                if (self.homing_clearance == "move"
+                        and a == self.homing_axis):
+                    self._g28_clearance(gcmd, a, b, kind, pos, homed)
+                    # B may have moved
+                    pos = self.toolhead.get_position()
+                    continue
+                if kind != "known":
+                    # B homes earlier in this G28: the backstop judges A at
+                    # B's real post-home position. B unknown: the backstop
+                    # judges A only against the zones whose limited axes
+                    # are homed, so none that limits B
+                    continue
+                # Z unhomed: at the lift if this G28 runs one (_lift_z set:
+                # safe_z_home's or Beacon's), not at the Z reported now;
+                # else every zone full height
+                zone, _start, _end = self._home_sweep(
+                    a, self._xy_rails[a], pos, homed, lift_z=self._lift_z)
+                if zone is not None:
+                    raise self.printer.command_error(
+                        refuse_text(REFUSE_G28, a, pos, zone))
+        except self.printer.command_error:
+            raise
+        except Exception as e:
+            # only a command_error may leave here (fail closed)
+            logging.exception("KRAP: the homing check failed")
+            raise self.printer.command_error(
+                FAULT % (str(e) or type(e).__name__,))
+
+    def _predict_post_home(self, rail):
+        """Where a home of this X/Y rail leaves it: on its endstop
+        (mainline, and Kalico without use_sensorless_homing), or
+        retract_dist off it toward the travel on Kalico with
+        use_sensorless_homing, which retracts again after the home."""
+        hi = rail.get_homing_info()
+        pos = hi.position_endstop
+        if (getattr(hi, "use_sensorless_homing", False)
+                and hi.retract_dist > 0):
+            pos += -hi.retract_dist if hi.positive_dir else hi.retract_dist
+        return pos
+
+    def _clearance_target(self, b_axis, rail_b, zone):
+        """The zone's face on B's homing side (the end B's endstop is at):
+        where move mode puts B before A homes."""
+        if rail_b.get_homing_info().positive_dir:
+            return zone.hi[b_axis]
+        return zone.lo[b_axis]
+
+    def _lift_top(self, zone, homed):
+        """The zone's top when lifting Z can clear it (Z homed, the top
+        finite and within Z's travel), else None: the advice then isn't
+        'lift Z', which couldn't work."""
+        top = zone.hi[2]
+        if ("z" in homed and math.isfinite(top)
+                and top <= self.machine.z_travel[1]):
+            return top
+        return None
+
+    def _g28_clearance(self, gcmd, a, b, kind, pos, homed):
+        """homing_clearance: move, for a G28 that homes the clearance axis
+        a, with b the other of X/Y and kind from g28_plan. Refuses with a
+        precise message, or moves b to the homing-side face of the zone
+        a's sweep would cross and lets the home run. Moves only through
+        toolhead.manual_move, so the move check sees every move; it counts
+        a zone only once the axes the zone limits are homed, so with a not
+        homed, b's move is first judged here over a's whole travel."""
+        rail_a, rail_b = self._xy_rails[a], self._xy_rails[b]
+        A, B = AXES[a].upper(), AXES[b].upper()
+        err = self.printer.command_error
+        if kind == "unknown":
+            if self._homing_zones():
+                raise err(B_UNKNOWN % (B, A, B))
+            return
+        if kind == "earlier":
+            # b homes first in this G28: judge a at b's predicted end. A hit
+            # means that end is inside the zone's b range (it can't be
+            # crossed along a otherwise)
+            at = list(pos)
+            at[b] = self._predict_post_home(rail_b)
+            zone, _s, _e = self._home_sweep(a, rail_a, at, homed + AXES[b],
+                                            lift_z=self._lift_z)
+            if zone is None:
+                return
+            if zone.lo[b] == -INF and zone.hi[b] == INF:
+                # no bound on b: no move of b can clear it (the span text)
+                raise err(refuse_text(REFUSE_G28, a, at, zone))
+            # Z homed: the hit was at the current Z, below a top if the
+            # zone has one, and lifting Z clears it
+            top = self._lift_top(zone, homed)
+            face = self._clearance_target(b, rail_b, zone)
+            lo, hi = rail_b.get_range()
+            if not lo <= face <= hi:        # beyond travel, or open (inf)
+                if top is not None:
+                    raise err(POST_HOME_INSIDE_LOW % (
+                        B, B, at[b], zone.name, fmt_range(zone, b), top))
+                raise err(POST_HOME_INSIDE % (B, B, at[b], zone.name,
+                                              fmt_range(zone, b)))
+            if top is not None:
+                raise err(COLD_BLOCKED_LOW % (B, B, at[b], A, zone.name,
+                                              fmt_range(zone, b), B, face, A,
+                                              top))
+            raise err(COLD_BLOCKED % (B, B, at[b], A, zone.name,
+                                      fmt_range(zone, b), B, face, A))
+        # "known": b was homed before this G28 and doesn't home before a.
+        # Z unhomed: judged at the lift; on a hit Z_UNKNOWN still refuses
+        # below, since b's move would run before the lift
+        zone, _s, _e = self._home_sweep(a, rail_a, pos, homed,
+                                        lift_z=self._lift_z)
+        if zone is None:
+            return
+        if zone.lo[b] == -INF and zone.hi[b] == INF:
+            # no bound on b: no move of b can clear it (the span text)
+            raise err(refuse_text(REFUSE_G28, a, pos, zone))
+        post = self._predict_post_home(rail_b)
+        if zone.lo[b] < post < zone.hi[b]:
+            top = self._lift_top(zone, homed)
+            if top is not None:
+                # the hit was at the current Z, below the zone's top
+                raise err(POST_HOME_INSIDE_LOW % (
+                    B, B, post, zone.name, fmt_range(zone, b), top))
+            raise err(POST_HOME_INSIDE % (B, B, post, zone.name,
+                                          fmt_range(zone, b)))
+        target = self._clearance_target(b, rail_b, zone)
+        lo, hi = rail_b.get_range()
+        if not lo <= target <= hi:
+            raise err(refuse_text(REFUSE_G28, a, pos, zone))
+        if "z" not in homed:
+            raise err(Z_UNKNOWN % (B, zone.name, A, B))
+        # the Z the lift ends at, which the move and the home then run at
+        hop = min(self.homing_z_hop, self.machine.z_travel[1])
+        zm = max(pos[2], hop)
+        zones = self._homing_zones()
+        if AXES[a] in homed:
+            # the lift (if any), then the straight move along b at the
+            # lifted Z and at Z as it is now; no L-shaped route that would
+            # also move a (chat 2026-11-15 D2)
+            cur = list(pos[:3])
+            up = [cur[0], cur[1], zm]
+            segs = [(cur, up)] if zm > cur[2] else []
+            for start in (up, cur):
+                end = list(start)
+                end[b] = target
+                segs.append((start, end))
+            for start, end in segs:
+                hit = find_hit(zones, start, end)
+                if hit is not None:
+                    raise err(MOVE_BLOCKED % (B, target, A, pos[a], hit.name,
+                                              A))
+        else:
+            # a unknown: b's move swept over a's whole travel
+            a_lo, a_hi = rail_a.get_range()
+            b_lo, b_hi = min(pos[b], target), max(pos[b], target)
+            for z in zones:
+                if (z.lo[b] < b_hi and z.hi[b] > b_lo
+                        and z.lo[a] < a_hi and z.hi[a] > a_lo):
+                    raise err(A_UNKNOWN % (A, B, z.name, B))
+        # before anything moves: a's sweep with b at the target, at Z now
+        # and at the lifted Z (chat P5)
+        at = list(pos)
+        at[b] = target
+        for zv in (pos[2], zm):
+            at[2] = zv
+            hit, _s, _e = self._home_sweep(a, rail_a, at, homed)
+            if hit is not None:
+                raise err(refuse_text(REFUSE_G28, a, at, hit))
+        if pos[2] < hop:
+            self.toolhead.manual_move([None, None, hop], HOMING_Z_HOP_SPEED)
+        coord = [None, None, None]
+        coord[b] = target
+        self.toolhead.manual_move(coord, HOMING_CLEARANCE_SPEED)
+        self.toolhead.wait_moves()
+        # the same sweep again, from where the toolhead really is now
+        now = self.toolhead.get_position()
+        hit, _s, _e = self._home_sweep(a, rail_a, now, homed)
+        if hit is not None:
+            raise err(refuse_text(REFUSE_G28, a, now, hit))
+        gcmd.respond_info(MOVED % (B, pos[b], target, A, zone.name))
 
     # ---- cached plan for get_status (read by the KRAP page) --------------
     def _refresh_plan(self):
@@ -2205,8 +2869,8 @@ class KRAP:
 
         gcmd.respond_info("\n".join(lines))
 
-    cmd_KRAP_SET_help = ("Enable/disable KRAP globally or one zone:"
-                         " KRAP_SET ENABLE=0|1 [ZONE=name]")
+    cmd_KRAP_SET_help = ("Enable/disable KRAP globally or one zone (move and"
+                         " homing checks): KRAP_SET ENABLE=0|1 [ZONE=name]")
 
     def cmd_KRAP_SET(self, gcmd):
         enable = bool(gcmd.get_int("ENABLE", minval=0, maxval=1))
