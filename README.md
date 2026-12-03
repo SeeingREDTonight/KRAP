@@ -308,7 +308,7 @@ A refusal looks like this:
 KRAP: homing Y at X112.50 would cross red zone 'rear_z_post' (X60.00..150.00); move X out of that range first, or set homing_clearance: move with homing_clearance_axes: y
 ```
 
-The zones that count are the ones that block moves right now: enabled zones, and printing-only zones while a print is running. `probing: allow` makes no difference here, since homing isn't a mesh. With Z homed, a zone that is only low down (`z_max`) blocks only if the toolhead is below it; with Z not homed, every zone counts as full height. `KRAP_SET ENABLE=0`, or switching a zone off, turns these checks off too.
+The zones that count are the ones that block moves right now: enabled zones, and printing-only zones while a print is running. `probing: allow` makes no difference here, since homing isn't a mesh. With Z homed, a zone that is only low down (`z_max`) blocks only if the toolhead is below it; with Z not homed, every zone counts as full height, except at a `G28` that `[safe_z_home]` lifts (below). `KRAP_SET ENABLE=0`, or switching a zone off, turns these checks off too.
 
 A home is judged only once every `require_homed` axis other than the one homing is homed. With the default `xy`, that is the other axis. With `require_homed: xyz`, no X or Y home is checked while Z isn't homed.
 
@@ -316,9 +316,13 @@ A home is judged only once every `require_homed` axis other than the one homing 
 
 **What can't be checked.** A home whose other axis isn't homed can't be protected by either check: nothing knows where that axis is. On a cold `G28` that is always the first axis to home. If the toolhead could be standing where that home would hit something, move it clear by hand first.
 
-`[safe_z_home]` lifts Z (`z_hop`) before homing X and Y, but the `G28` check reads Z before the lift. For a zone that is only low down, the `G28` check can refuse a home that would pass at the lifted height. Lift Z first.
+`[safe_z_home]` lifts Z (`z_hop`) before homing X and Y. With Z homed and below `z_hop`, the `G28` check judges at the Z before the lift, so for a zone that is only low down it can refuse a home that would pass at the lifted height. Lift Z first. While Z isn't homed, it judges at `z_hop`.
 
-**A low zone where the first axis ends its home.** While Z isn't homed, as on a cold `G28` (`[safe_z_home]` lifts Z, then marks it unhomed again), every zone counts as full height. So a low zone (`z_max`) that covers the first-homed axis's post-home position (X0, say, when X homes first, to the left), anywhere along the other axis's travel, blocks every cold `G28`: the check inside the home refuses the second axis, and the motors go off. Moving the toolhead first doesn't help, since a bare `G28` homes the first axis back to the same place, and `homing_clearance: move` refuses it too. Don't shrink or move the zone off the real obstacle to get past this. For now there are two ways through, in a macro:
+**A low zone where the first axis ends its home.** Take a low zone (`z_max`) that covers the first-homed axis's post-home position (X0, say, when X homes first, to the left), anywhere along the other axis's travel. With a `[safe_z_home]` that lifts (`z_hop` above 0), a cold `G28` judges it at `z_hop`: if its top, plus `[krap] margin`, is at or below `z_hop`, it doesn't block; a taller one counts as full height. Without such a lift (no `[safe_z_home]`, `z_hop: 0`, or a `[homing_override]` script that lifts Z and then leaves it unhomed through its X/Y homes, such as `CLEAR_HOMED=Z` after the lift, `SET_HOMED` without Z, or a `FORCE_MOVE` lift), every zone counts as full height while Z isn't homed, because the reported Z can be left over from before the motors went off.
+
+`z_hop` is a height above where the nozzle started, at that XY. If the nozzle could start below the bed (parked over a lower purge bucket, say), or the bed or gantry can be tilted before levelling, keep a low zone's top below `z_hop` by more than that.
+
+A low zone that counts as full height there blocks every cold `G28`: the check inside the home refuses the second axis, and the motors go off. Moving the toolhead first doesn't help, since a bare `G28` homes the first axis back to the same place, and `homing_clearance: move` refuses it too. Don't shrink or move the zone off the real obstacle to get past this. For now there are two ways through, in a macro:
 
 - **Home one axis at a time**, moving the first one out of the zone's range in between: `G28 X`, then `G1 X…` to a spot clear of the zone, then `G28 Y` and `G28 Z`. The zone stays on, and Y's home is still checked. KRAP doesn't check that `G1 X` while Y isn't homed (with the default `require_homed`), so pick a spot you know is clear. Under `[safe_z_home]`, each of these `G28`s (`G28 X`, `G28 Y` and `G28 Z`) lifts Z by `z_hop` while Z isn't homed, so Z rises three times before it homes: make sure there's room for that.
 - **Switch that zone off around the home**: `KRAP_SET ENABLE=0 ZONE=<name>`, then `G28`, then `KRAP_SET ENABLE=1 ZONE=<name>`. That zone protects nothing during the home. If the `G28` fails, the macro stops there, and the zone stays off until you send `KRAP_SET ENABLE=1 ZONE=<name>`.
@@ -361,6 +365,7 @@ On a `G28 Y` with X, Y and Z homed and X between 60 and 150, KRAP lifts Z if nee
 #### `[homing_override]` and `G28` macros
 
 - **`[homing_override]`:** KRAP judges the `G28`s its script sends, each at the positions of that moment, so the script's own moves between homes count. A `G28` the override passes straight through, because it names none of the override's `axes`, is judged itself.
+- **`SET_KINEMATIC_POSITION`** marks X, Y and Z homed unless told otherwise (`SET_HOMED` defaults to `xyz`), so KRAP takes the X and Y it sets as real; after motors off they aren't. In a homing script, use `SET_KINEMATIC_POSITION Z=0 SET_HOMED=Z`.
 - **A `[gcode_macro G28]` with `rename_existing`:** KRAP judges the renamed command the macro calls (for example `G28.1`), not the macro.
 
 Either way, a refusal stops the script or macro at that `G28`, and whatever it did before has already happened. The check inside the home applies too.
