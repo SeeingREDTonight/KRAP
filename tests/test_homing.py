@@ -756,8 +756,30 @@ def test_move_mode_z_homed_below_a_low_zone_says_lift_z():         # I3
     with pytest.raises(p.command_error) as e:
         p.lookup_object("gcode").run_script_from_command("G28")
     assert str(e.value) == ("KRAP: X ends its home at X60.00, and homing Y from there would cross red"
-                            " zone 'mid' (X40.00..150.00); lift Z to Z5.00 or higher first")
+                            " zone 'mid' (X40.00..150.00); home X, move it to 40.00, then home Y,"
+                            " or lift Z to Z5.00 or higher first")
+    assert "check the zone's bounds" not in str(e.value)
     assert th.moves == [] and base.calls == []
+
+def test_lift_z_advice_only_for_a_top_within_z_travel():
+    bounds = ("KRAP: X ends its home at X0.00, inside red zone 'tall' (X-..20.00);"
+              " check the zone's bounds and [krap] margin")
+    tall = box("tall", x=(None, 20), y=(200, None), z=(None, 300))   # top above the 250 travel
+    k, p, th, base = g28_krap([tall], (100, 50, 2), ini=MOVE_INI)    # "earlier": a bare G28
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28")
+    assert str(e.value) == bounds and th.moves == [] and base.calls == []
+    k, p, th, base = g28_krap([tall], (10, 50, 2), ini=MOVE_INI)     # "known": G28 Y
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert str(e.value) == bounds and th.moves == [] and base.calls == []
+    mid = box("mid", x=(40, 150), y=(100, 140), z=(None, 300))
+    k, p, th, base = g28_krap([mid], (100, 50, 2), ini=MOVE_INI, kalico_rails=True)
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28")
+    assert str(e.value) == ("KRAP: X ends its home at X60.00, and homing Y from there would cross red"
+                            " zone 'mid' (X40.00..150.00); home X, move it to 40.00, then home Y,"
+                            " or check the zone's bounds and [krap] margin")
 
 def test_lift_z_advice_counts_the_margin_and_a_top_equal_to_z_passes():
     ini = MOVE_INI.replace("[krap]", "[krap]\nmargin: 1")
