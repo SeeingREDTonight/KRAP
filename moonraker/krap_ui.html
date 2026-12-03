@@ -569,6 +569,7 @@ function diffSource() {
   if (!P) return {error: "loading profiles…"};
   const A = P[CMP.a], B = P[CMP.b];
   if (!A || !B) return {error: "pick two profiles"};
+  if (CMP.a === CMP.b) return {error: "both sides are '" + CMP.a + "': pick two different meshes, or untick compare"};
   const a = A.points, b = B.points;
   const pa = profParams(A), pb = profParams(B);
   if (!a || !b || a.length !== b.length || a[0].length !== b[0].length || pa.some((v, i) => Math.abs(v - pb[i]) > 0.01))
