@@ -480,6 +480,7 @@ With `override_bed_mesh: True` (the default), **every** `BED_MESH_CALIBRATE` goe
 | `BED_MESH_CALIBRATE ADAPTIVE=1` | mesh only where the print is, kept inside the safe area |
 | `BED_MESH_CALIBRATE MESH_MIN=… MESH_MAX=…` | your area, trimmed to the safe area if needed |
 | anything with `MESH_RADIUS` (round beds) | passed straight through untouched |
+| any mesh while KRAP is off (`KRAP_SET ENABLE=0`) | one scan of the largest area clear of the zones, so a forgotten `ENABLE=0` can't mesh into them |
 
 ### Full-bed modes (`full_mesh`)
 

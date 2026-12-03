@@ -18,11 +18,7 @@ from . import krap
 
 class RedZone(krap.Box):
     def __init__(self, config):
-        name, lo, hi = krap.parse_zone(config)
-        enforce = config.getchoice(
-            "enforce", {"always": "always", "printing": "printing"}, "always")
-        probing = config.getchoice(
-            "probing", {"avoid": "avoid", "allow": "allow"}, "avoid")
+        name, lo, hi, enforce, probing = krap.parse_zone(config)
         krap.Box.__init__(self, name, lo, hi,
                           config.getboolean("enabled", True), enforce,
                           probing)

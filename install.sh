@@ -145,14 +145,15 @@ if [ -d "$CONFIG_DIR" ]; then
     if [ -e "$KDIR/krap.cfg" ]; then
         info "krap/krap.cfg already exists: left as it is"
     elif [ -e "$CONFIG_DIR/krap.cfg" ]; then
-        # older installs kept krap.cfg loose in the config folder
-        if ask "Move krap.cfg into the krap/ folder (and update printer.cfg's include)?"; then
+        # older installs kept krap.cfg loose in the config folder; it moves
+        # only when the include that reads it can be updated too
+        if ! { [ -f "$PCFG" ] && grep -qE '^\[include krap\.cfg\]' "$PCFG"; }; then
+            info "krap.cfg left where it is: printer.cfg has no [include krap.cfg] line to update; KRAP still keeps its other files in krap/"
+        elif ask "Move krap.cfg into the krap/ folder (and update printer.cfg's include)?"; then
             mv "$CONFIG_DIR/krap.cfg" "$KDIR/krap.cfg"
-            if [ -f "$PCFG" ] && grep -qE '^\[include krap\.cfg\]' "$PCFG"; then
-                cp "$PCFG" "$PCFG.before-krap-folder"
-                sed -i 's|^\[include krap\.cfg\]|[include krap/krap.cfg]|' "$PCFG"
-                info "printer.cfg now includes krap/krap.cfg (backup: printer.cfg.before-krap-folder)"
-            fi
+            cp "$PCFG" "$PCFG.before-krap-folder"
+            sed -i 's|^\[include krap\.cfg\]|[include krap/krap.cfg]|' "$PCFG"
+            info "printer.cfg now includes krap/krap.cfg (backup: printer.cfg.before-krap-folder)"
             info "moved krap.cfg into $KDIR (KRAP moves its other files there on the next start)"
         else
             info "krap.cfg left where it is; KRAP still keeps its other files in krap/"
@@ -167,11 +168,12 @@ fi
 
 # 4. printer.cfg include: must be the first line so placeholders work
 if [ -f "$PCFG" ]; then
-    if grep -qE '^\[include (krap/)?krap\.cfg\]' "$PCFG"; then
+    # any spelling, e.g. [include ./krap.cfg]: never add a second include
+    if grep -qE '^\[include [^]]*krap\.cfg\]' "$PCFG"; then
         info "printer.cfg already includes KRAP"
         # placeholders only work when KRAP is read before everything else
         first="$(grep -vE '^[[:space:]]*([#;].*)?$' "$PCFG" | head -n 1)"
-        if ! [[ "$first" =~ ^\[include\ (krap/)?krap\.cfg\] ]]; then
+        if ! [[ "$first" =~ ^\[include\ [^]]*krap\.cfg\] ]]; then
             red "  but not as the first line: move [include krap/krap.cfg] to the very top of printer.cfg"
         fi
     elif ask "Add [include krap/krap.cfg] as the first line of printer.cfg?"; then

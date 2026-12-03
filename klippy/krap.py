@@ -58,12 +58,17 @@ def rapid_scan_probe_ok(name):
 
 # ---- red zone geometry ---------------------------------------------------
 def parse_zone(config):
-    """(name, lo, hi) from a [krap_redzone <name>] section."""
+    """(name, lo, hi, enforce, probing) from a [krap_redzone <name>]
+    section."""
     parts = config.get_name().split(None, 1)
     if len(parts) != 2 or not parts[1].strip():
         raise config.error(
             "KRAP: use [krap_redzone <name>], e.g. [krap_redzone front_left]")
     name = parts[1].strip()
+    if len(name.split()) > 1:
+        # G-code splits ZONE=front left at the space: KRAP_SET couldn't reach it
+        raise config.error("KRAP: red zone '%s': use a name without spaces,"
+                           " e.g. %s" % (name, "_".join(name.split())))
     lo, hi, any_bound = [], [], False
     for a in AXES:
         vmin = config.getfloat(a + "_min", None)
@@ -79,7 +84,11 @@ def parse_zone(config):
     if not any_bound:
         raise config.error("KRAP: red zone '%s' has no bounds and would"
                            " block the whole machine" % name)
-    return name, tuple(lo), tuple(hi)
+    enforce = config.getchoice(
+        "enforce", {"always": "always", "printing": "printing"}, "always")
+    probing = config.getchoice(
+        "probing", {"avoid": "avoid", "allow": "allow"}, "avoid")
+    return name, tuple(lo), tuple(hi), enforce, probing
 
 
 class Box:
@@ -1069,12 +1078,14 @@ def qgl_miss(transitions, c):
     return out
 
 
-def qgl_holdout(transitions, current, max_runs=30):
+def qgl_holdout(transitions, current, max_runs=30, between=None):
     """Leave-one-run-out check of the corner fit: each run's corrections
     are predicted by corners fitted without that run, and by the current
     corners. Returns (runs checked, fitted miss RMS, current miss RMS,
     corner spread across the fits [x_left, x_right, y_front, y_back]) in
-    mm, or None with too few runs. The newest max_runs runs are checked."""
+    mm, or None with too few runs. The newest max_runs runs are checked.
+    between(): called before each fit (the command lets Klipper's timers
+    run there: 30 fits in one go can starve the heaters on a slow host)."""
     runs = []
     for t in transitions:
         if t.get("run") not in runs:
@@ -1084,6 +1095,8 @@ def qgl_holdout(transitions, current, max_runs=30):
     for r in runs:
         test = [t for t in transitions if t.get("run") == r]
         train = [t for t in transitions if t.get("run") != r]
+        if between is not None:
+            between()
         f = trusted_fit(train, current)
         if f is None:
             continue
@@ -1719,9 +1732,10 @@ class KRAP:
     def _config_zones(self, config):
         zones = []
         for sc in config.get_prefix_sections("krap_redzone"):
-            name, lo, hi = parse_zone(sc)
+            name, lo, hi, enforce, probing = parse_zone(sc)
             z = Box(name, lo, hi,
-                    sc.getboolean("enabled", True, note_valid=False))
+                    sc.getboolean("enabled", True, note_valid=False),
+                    enforce, probing)
             z.apply_margin(self.margin)
             zones.append(z)
         return zones
@@ -1736,7 +1750,10 @@ class KRAP:
         if not reach.valid(1.0):
             raise config.error("KRAP: the probe can't reach the bed;"
                                " check bed_min/bed_max and probe_offset")
-        qgl = self.planner.plan_qgl(zones)
+        # as at runtime (_zone_list): QGL may pass over "probing: allow"
+        # zones; the Z home spots still avoid them (homing isn't probing)
+        qgl = self.planner.plan_qgl([z for z in zones
+                                     if z.probing == "avoid"])
         learned = self.qgl_data.get("applied")
         self.qgl_source = "applied" if learned else None
         if not learned:
@@ -1896,8 +1913,19 @@ class KRAP:
         try:
             with open(path) as f:
                 data = json.load(f)
-            return data if isinstance(data, type(default)) else default
-        except (IOError, OSError, ValueError):
+            if isinstance(data, type(default)):
+                return data
+            raise ValueError("not a %s" % type(default).__name__)
+        except (IOError, OSError):
+            return default
+        except ValueError:
+            # set it aside: the next save would write over what's in it
+            logging.exception("KRAP: %s can't be read; kept as %s.bad",
+                              path, path)
+            try:
+                os.replace(path, path + ".bad")
+            except OSError:
+                pass
             return default
 
     def _remember_mask(self, bm, profile, measured):
@@ -1934,17 +1962,10 @@ class KRAP:
 
     # ---- QGL recording ------------------------------------------------------
     def _qgl_load(self):
-        import json
-        if not self.qgl_file:
-            return {"transitions": [], "runs": []}
-        try:
-            with open(self.qgl_file) as f:
-                data = json.load(f)
-            data.setdefault("transitions", [])
-            data.setdefault("runs", [])
-            return data
-        except (IOError, OSError, ValueError):
-            return {"transitions": [], "runs": []}
+        data = self._json_load(self.qgl_file, {})
+        data.setdefault("transitions", [])
+        data.setdefault("runs", [])
+        return data
 
     def _qgl_save(self):
         import json
@@ -3970,9 +3991,14 @@ class KRAP:
 
     def _run_mesh_inner(self, gcmd):
         params = gcmd.get_command_parameters()
-        # round beds and a disabled KRAP go through untouched
-        if not self.enabled or "MESH_RADIUS" in params:
+        # round beds go through untouched. A disabled KRAP still keeps the
+        # area clear of the zones (a mesh_min: krap placeholder spans them),
+        # but doesn't stitch scans
+        if "MESH_RADIUS" in params:
             return self._passthrough(gcmd)
+        if not self.enabled:
+            gcmd.respond_info("KRAP is off: the mesh area still avoids the"
+                              " red zones")
         adaptive = gcmd.get_int("ADAPTIVE", 0)
         margin = gcmd.get_float("ADAPTIVE_MARGIN", self.adaptive_margin,
                                 minval=0.)
@@ -3996,7 +4022,7 @@ class KRAP:
                 area = objects if area is None else area.intersect(objects)
                 adaptive_used = True
                 objects_area = objects
-        if (area is None and not adaptive_used
+        if (area is None and not adaptive_used and self.enabled
                 and self.full_mesh in ("continuous", "multi")
                 and "PROBE_METHOD" not in params):
             if self.full_mesh == "continuous" and \
@@ -5933,7 +5959,8 @@ class KRAP:
                        " fitted %.4f mm"
                        % (len(cur_left), sum(cur_left) / len(cur_left),
                           sum(fit_left) / len(fit_left)))
-        ho = qgl_holdout(tr, cur)
+        ho = qgl_holdout(tr, cur, between=lambda: self.reactor.pause(
+            self.reactor.monotonic() + 0.001))
         if ho is not None:
             n, fit_m, cur_m, spread = ho
             out.append("  checked on runs left out of the fit (%d): a fit"
