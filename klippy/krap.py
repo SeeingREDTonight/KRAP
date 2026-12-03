@@ -161,17 +161,25 @@ def find_hit(zones, start, end, naxes=3):
     return None
 
 
-def sweep_hit(zones, axis, a_start, a_end, pos, use_z, far_limit=None):
+def sweep_hit(zones, axis, a_start, a_end, pos, use_z, far_limit=None,
+              lift_z=None):
     """The first zone a homing sweep along `axis` (0 or 1) from a_start to
     a_end crosses; the other coordinates come from pos = (x, y, z). Judged
     in 3D when use_z, else in X/Y. far_limit is the travel-limit start,
     given only when the axis is unhomed: a zone face at or beyond it is
-    treated as open, since the real start is somewhere short of it."""
-    naxes = 3 if use_z else 2
+    treated as open, since the real start is somewhere short of it.
+    Without use_z, lift_z (the nozzle is at least that high) judges in 3D
+    at lift_z with every zone reaching down: only a top above it blocks."""
+    lifted = not use_z and lift_z is not None
+    naxes = 3 if use_z or lifted else 2
     start, end = list(pos[:3]), list(pos[:3])
+    if lifted:
+        start[2] = end[2] = lift_z
     start[axis], end[axis] = a_start, a_end
     for z in zones:
         lo, hi = list(z.lo), list(z.hi)
+        if lifted:
+            lo[2] = -INF
         if far_limit is not None:
             if a_start <= a_end and lo[axis] <= far_limit:
                 lo[axis] = -INF
@@ -1582,9 +1590,12 @@ class KRAP:
         self._exempt_depth = 0
         self._homing_supported = False
         self._xy_rails = ()
-        # the check at G28: the command wrapped and its original handler
+        # the check at G28: the command wrapped and its original handler;
+        # safe_z_home's z_hop while a G28 that will lift by it runs, else
+        # None (_krap_g28)
         self._g28_name = None
         self._g28_orig = None
+        self._lift_z = None
         self.plan = {}
         # the same plan unrounded, for KRAP_CALC's printout
         self._plan_parts = None
@@ -2316,12 +2327,14 @@ class KRAP:
             logging.exception("KRAP: could not read a drip move")
             return False                    # fail safe: keep the check
 
-    def _home_sweep(self, axis, rail, pos, homed):
+    def _home_sweep(self, axis, rail, pos, homed, lift_z=None):
         """(zone, a_start, a_end) for a home of X or Y (axis 0 or 1): the
         zone its sweep from its start to its endstop would cross, or None.
         The start is the real position if the axis is homed, else its
         travel limit away from the endstop. Not judged (None) unless every
-        require_homed axis but this one is in homed (homed_axes)."""
+        require_homed axis but this one is in homed (homed_axes). With Z
+        homed it is judged at pos's Z; without, at lift_z (safe_z_home's
+        lift, see sweep_hit) if given, else with every zone full height."""
         info = rail.get_homing_info()
         a_end = info.position_endstop
         far_limit = None
@@ -2333,7 +2346,8 @@ class KRAP:
         if not (set(self.require_homed) - {AXES[axis]}) <= set(homed):
             return None, a_start, a_end
         zone = sweep_hit(self._homing_zones(), axis, a_start, a_end, pos,
-                         "z" in homed, far_limit)
+                         "z" in homed, far_limit,
+                         None if "z" in homed else lift_z)
         return zone, a_start, a_end
 
     def _on_home_rails_begin(self, homing_state, rails):
@@ -2356,7 +2370,14 @@ class KRAP:
                 pos = self.toolhead.get_position()
                 homed = self.kin.get_status(
                     self.reactor.monotonic())["homed_axes"]
-                zone, _start, _end = self._home_sweep(a, rail, pos, homed)
+                # safe_z_home's lift only if it happened and nothing has
+                # moved Z since: Z still unhomed, at the lift Z
+                lift_z = self._lift_z
+                if (lift_z is None or "z" in homed
+                        or abs(pos[2] - lift_z) > 1e-6):    # float noise
+                    lift_z = None
+                zone, _start, _end = self._home_sweep(a, rail, pos, homed,
+                                                      lift_z)
                 if zone is not None:
                     raise self.printer.command_error(
                         refuse_text(REFUSE_BACKSTOP, a, pos, zone))
@@ -2408,12 +2429,42 @@ class KRAP:
         # KRAP's handler for G28 (or the command a G28 macro renamed). A
         # comment, not a docstring: Kalico would take a docstring as the
         # command's help text.
+        prev = self._lift_z
         try:
+            # A': safe_z_home sets Z to 0 and lifts it by z_hop before X/Y
+            # home, so low zones are judged at that lift; a Z left over
+            # from before the motors went off is never trusted
+            self._lift_z = self._g28_lift_z()
             self._g28_check(gcmd)
             self._g28_orig(gcmd)
         finally:
+            self._lift_z = prev
             # no X/Y home outlives its G28, failed or not
             self._xy_home_axis = None
+
+    def _g28_lift_z(self):
+        """safe_z_home's z_hop if the command KRAP wraps is safe_z_home's
+        G28 and it will lift Z (z_hop above 0, Z not homed now), else None:
+        every zone then counts as full height while Z isn't homed."""
+        try:
+            szh = self.printer.lookup_object("safe_z_home", None)
+            # a plain function has no __self__; a rename macro's renamed
+            # command is safe_z_home's handler itself
+            if (szh is None
+                    or getattr(self._g28_orig, "__self__", None) is not szh):
+                return None
+            z = getattr(szh, "z_hop", 0.)
+            # any float is accepted there: below 0 lowers Z, 0 doesn't lift
+            if not (isinstance(z, (int, float)) and math.isfinite(z)
+                    and z > 0):
+                return None
+            homed = self.kin.get_status(self.reactor.monotonic())["homed_axes"]
+            if "z" in homed:
+                return None
+            return float(z)
+        except Exception:
+            logging.exception("KRAP: could not read safe_z_home's z_hop")
+            return None                     # full height: the safe side
 
     def _g28_check(self, gcmd):
         """Refuse a G28 before anything moves when an axis it homes would
@@ -2452,8 +2503,10 @@ class KRAP:
                     # B's real post-home position. B unknown: nobody can
                     # judge A's home (the backstop needs B homed too)
                     continue
-                zone, _start, _end = self._home_sweep(a, self._xy_rails[a],
-                                                      pos, homed)
+                # Z unhomed: at the lift the home will run at, not the Z
+                # reported now (left over from before the lift)
+                zone, _start, _end = self._home_sweep(
+                    a, self._xy_rails[a], pos, homed, lift_z=self._lift_z)
                 if zone is not None:
                     raise self.printer.command_error(
                         refuse_text(REFUSE_G28, a, pos, zone))
@@ -2503,7 +2556,8 @@ class KRAP:
             # crossed along a otherwise)
             at = list(pos)
             at[b] = self._predict_post_home(rail_b)
-            zone, _s, _e = self._home_sweep(a, rail_a, at, homed + AXES[b])
+            zone, _s, _e = self._home_sweep(a, rail_a, at, homed + AXES[b],
+                                            lift_z=self._lift_z)
             if zone is None:
                 return
             face = self._clearance_target(b, rail_b, zone)
@@ -2513,8 +2567,11 @@ class KRAP:
                                               fmt_range(zone, b)))
             raise err(COLD_BLOCKED % (B, B, at[b], A, zone.name,
                                       fmt_range(zone, b), B, face, A))
-        # "known": b was homed before this G28 and doesn't home before a
-        zone, _s, _e = self._home_sweep(a, rail_a, pos, homed)
+        # "known": b was homed before this G28 and doesn't home before a.
+        # Z unhomed: judged at the lift; on a hit Z_UNKNOWN still refuses
+        # below, since b's move would run before the lift
+        zone, _s, _e = self._home_sweep(a, rail_a, pos, homed,
+                                        lift_z=self._lift_z)
         if zone is None:
             return
         post = self._predict_post_home(rail_b)
