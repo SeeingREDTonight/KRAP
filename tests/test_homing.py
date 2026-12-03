@@ -235,6 +235,31 @@ def g28_krap(zones, pos, homed="xyz", ini=fakes.BASE_INI, extra_objects=(), kali
     th = p.lookup_object("toolhead"); th.position[:3] = list(pos); th.get_kinematics().homed = set(homed)
     return k, p, th, held["base"]
 
+class FakeSafeZHome:
+    """[safe_z_home] as KRAP reads it: z_hop, and cmd_G28, whose bound method a test registers
+    as G28. cmd_G28 records each call, then runs `during` with the command if set. It doesn't
+    lift Z or home anything."""
+    def __init__(self, z_hop=10.0):
+        self.z_hop, self.calls, self.during = z_hop, [], None
+
+    def cmd_G28(self, gcmd):
+        self.calls.append(gcmd)
+        if self.during is not None:
+            self.during(gcmd)
+
+def szh_krap(zones, pos, homed, ini=fakes.BASE_INI, z_hop=10.0, handler=None):
+    """fakes.make_krap with a FakeSafeZHome (z_hop given) added as "safe_z_home" and its bound
+    cmd_G28 registered as G28, or `handler` in its place when given. Then sets the position and
+    homed axes like homed_krap. Returns (k, p, th, szh)."""
+    szh = FakeSafeZHome(z_hop)
+
+    def before_ready(p):
+        p.add_object("safe_z_home", szh)
+        p.lookup_object("gcode").register_command("G28", handler or szh.cmd_G28)
+    k, p = fakes.make_krap(ini, zones=[copy.copy(z) for z in zones], before_ready=before_ready)
+    th = p.lookup_object("toolhead"); th.position[:3] = list(pos); th.get_kinematics().homed = set(homed)
+    return k, p, th, szh
+
 def test_g28_axes_counts_parameters_with_values():            # Review Focus 4
     p = fakes.FakePrinter()
     assert krap.g28_axes(fakes.FakeGCmd(p, {})) == "xyz"
@@ -468,3 +493,118 @@ def test_move_mode_fault_fails_closed(monkeypatch):
     with pytest.raises(p.command_error, match=r"the homing check failed \(boom\)"):
         p.lookup_object("gcode").run_script_from_command("G28 Y")
     assert th.moves == [] and base.calls == []
+
+# ---- A': low zones at safe_z_home's lift while Z isn't homed ------------------
+def test_sweep_at_the_lift_blocks_only_tops_above_it():
+    def hit(lo=None, hi=None, use_z=False):
+        zone = box("c", x=(60, 150), y=(200, None), z=(lo, hi))
+        return krap.sweep_hit([zone], 1, 100.0, 250.0, (100.0, 100.0, 50.0), use_z, lift_z=10.0) is zone
+    assert not hit(hi=5) and not hit(hi=10)                   # a top equal to the lift doesn't block
+    assert hit(hi=15)                                         # judged at the lift, not the reported Z50
+    assert hit(lo=30) and hit(lo=12, hi=20)                   # z_min only; a band above the lift
+    assert not hit(hi=15, use_z=True)                         # Z homed: the reported Z, lift ignored
+
+def test_sweep_at_the_lift_counts_the_margin():
+    ini = fakes.BASE_INI.replace("[krap]", "[krap]\nmargin: 3")
+    k, _ = fakes.make_krap(ini, zones=[box("c", x=(60, 150), y=(200, None), z=(None, 8))])
+    hit = krap.sweep_hit(k._homing_zones(), 1, 100.0, 250.0, (100.0, 100.0, 50.0), False, lift_z=10.0)
+    assert hit is not None and hit.name == "c"                # top 8 + margin 3 = 11
+
+BED_CLIP = box("bed_clip", x=(None, 20), y=(100, 140), z=(None, 5))
+
+def test_backstop_judges_at_the_lift_only_if_it_happened():
+    def begin(lift, z):
+        k, p, th = homed_krap([copy.copy(BED_CLIP)], (0, 0, z), homed="x")   # X's home ended at X0
+        k._lift_z = lift
+        p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[1]])
+    begin(10.0, 10.0)                                         # at the lift: the clip's top 5 is below
+    for lift, z in ((10.0, 50.0), (None, 10.0)):              # the lift didn't happen / no lift: full height
+        with pytest.raises(fakes.CommandError) as e:
+            begin(lift, z)
+        assert str(e.value).startswith("KRAP: homing Y at X0.00 would cross red zone 'bed_clip'")
+        assert str(e.value).endswith("(the home was stopped, so the motors are off; home again)")
+
+def test_lift_z_only_for_safe_z_homes_own_lift(monkeypatch):
+    assert g28_krap([POST], (0, 0, 0), homed="")[0]._g28_lift_z() is None          # no safe_z_home
+    for z_hop in (0.0, -5.0):                                                       # no lift, a drop
+        assert szh_krap([POST], (0, 0, 0), "", z_hop=z_hop)[0]._g28_lift_z() is None
+    assert szh_krap([POST], (0, 0, 0), "xyz")[0]._g28_lift_z() is None              # Z homed
+    other = FakeSafeZHome()
+    assert szh_krap([POST], (0, 0, 0), "", handler=other.cmd_G28)[0]._g28_lift_z() is None
+    assert szh_krap([POST], (0, 0, 0), "", handler=lambda gcmd: None)[0]._g28_lift_z() is None
+    k = szh_krap([POST], (0, 0, 0), "")[0]
+    assert k._g28_lift_z() == 10.0
+    monkeypatch.setattr(k.kin, "get_status", lambda *a: (_ for _ in ()).throw(ValueError("boom")))
+    assert k._g28_lift_z() is None                                                  # a fault: full height
+
+def test_lift_z_restored_after_the_g28_returns_or_raises():
+    k, p, th, szh = szh_krap([POST], (0, 0, 0), "")
+    gc, seen = p.lookup_object("gcode"), []
+    szh.during = lambda gcmd: seen.append(k._lift_z)
+    gc.run_script_from_command("G28")
+    assert seen == [10.0] and k._lift_z is None
+
+    def fail(gcmd):
+        seen.append(k._lift_z)
+        raise p.command_error("base failed")
+    szh.during = fail
+    k._lift_z = 7.0                                           # as if an outer call had set it
+    with pytest.raises(p.command_error, match="base failed"):
+        gc.run_script_from_command("G28")
+    assert seen == [10.0, 10.0] and k._lift_z == 7.0
+
+def test_nested_g28_restores_the_outer_lift_z():
+    k, p, th, szh = szh_krap([POST], (0, 0, 0), "")
+    gc, seen = p.lookup_object("gcode"), []
+
+    def outer(gcmd):
+        szh.during = None
+        th.get_kinematics().homed.add("z")                    # the inner G28 gets no lift (None)
+        gc.run_script_from_command("G28 X")
+        seen.append(k._lift_z)
+    szh.during = outer
+    gc.run_script_from_command("G28")
+    assert seen == [10.0] and k._lift_z is None and len(szh.calls) == 2
+
+def tall(top):
+    return box("tall", x=(60, 150), y=(200, None), z=(None, top))
+
+def test_g28_check_judges_at_the_lift_while_z_is_unhomed():
+    k, p, th, szh = szh_krap([tall(20)], (100, 100, 50), "xy")
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert str(e.value).startswith("KRAP: homing Y at X100.00 would cross red zone 'tall'")
+    assert "the home was stopped" not in str(e.value) and szh.calls == []
+    k, p, th, szh = szh_krap([tall(5)], (100, 100, 50), "xy")
+    p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert len(szh.calls) == 1
+    k, p, th, base = g28_krap([tall(5)], (100, 100, 50), homed="xy")       # no safe_z_home: full height
+    with pytest.raises(p.command_error, match="homing Y at X100.00 would cross red zone 'tall'"):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert base.calls == []
+
+def low(top):
+    return box("low", x=(None, 20), y=(200, None), z=(None, top))
+
+def test_move_mode_cold_g28_judges_at_the_lift():
+    k, p, th, szh = szh_krap([low(5)], (0, 0, 0), "", ini=MOVE_INI)       # X ends its home at X0
+    p.lookup_object("gcode").run_script_from_command("G28")
+    assert len(szh.calls) == 1 and th.moves == []
+    k, p, th, szh = szh_krap([low(15)], (0, 0, 0), "", ini=MOVE_INI)
+    with pytest.raises(p.command_error, match="X ends its home at X0.00, inside red zone 'low'"):
+        p.lookup_object("gcode").run_script_from_command("G28")
+    assert szh.calls == [] and th.moves == []
+    k, p, th, base = g28_krap([low(5)], (0, 0, 0), homed="", ini=MOVE_INI)  # no safe_z_home
+    with pytest.raises(p.command_error, match="X ends its home at X0.00, inside red zone 'low'"):
+        p.lookup_object("gcode").run_script_from_command("G28")
+    assert base.calls == [] and th.moves == []
+
+def test_move_mode_known_path_at_the_lift():
+    post = lambda top: box("post", x=(60, 150), y=(200, None), z=(None, top))
+    k, p, th, szh = szh_krap([post(5)], (100, 100, 50), "xy", ini=MOVE_INI)
+    p.lookup_object("gcode").run_script_from_command("G28 Y")         # no hit: no move, no Z_UNKNOWN
+    assert len(szh.calls) == 1 and th.moves == []
+    k, p, th, szh = szh_krap([post(15)], (100, 100, 50), "xy", ini=MOVE_INI)
+    with pytest.raises(p.command_error, match="Z is not homed, so X can't be moved clear of red zone 'post'"):
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert szh.calls == [] and th.moves == []

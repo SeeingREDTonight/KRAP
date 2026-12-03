@@ -147,6 +147,40 @@ CASES = [
     ("move_sensorless_cold_on_face", "cases/move_sensorless.cfg",
      ["G28", "KRAP_TEST_ASSERT_POS X=60"],
      {"mainline": "skip", "kalico": "pass"}),
+    # While Z isn't homed, a G28 that runs [safe_z_home]'s lift (z_hop
+    # above 0) is judged at z_hop with each zone reaching down: only a zone
+    # whose top is above z_hop blocks. Any other G28 with Z unhomed counts
+    # every zone as full height.
+    ("lift_cold_refuse", "cases/lift_cold_refuse.cfg", ["G28"], "pass"),
+    ("lift_cold_move", "cases/lift_cold_move.cfg", ["G28"], "pass"),
+    # (Red's main refuses this too: it judges Y's pass in 3D at Z0, inside
+    # the clip)
+    ("lift_no_szh", "cases/lift_no_szh.cfg", ["G28"],
+     ("fail", "(the home was stopped, so the motors are off; home again)")),
+    ("lift_top_above", "cases/lift_top_above.cfg", ["G28"],
+     ("fail", "(the home was stopped, so the motors are off; home again)")),
+    # the Z left over after motors off isn't trusted: judged at Z50, the
+    # clip would let Y's home run
+    ("leftover_no_szh", "cases/lift_no_szh.cfg",
+     ["KRAP_SET ENABLE=0 ZONE=bed_clip", "G28", "G1 Z50 F600", "M84",
+      "KRAP_SET ENABLE=1 ZONE=bed_clip", "G28"],
+     ("fail", "(the home was stopped, so the motors are off; home again)")),
+    # Z unhomed at a left-over Z50: the check at G28 judges at the lift
+    # (Z10). Top 20 is refused at G28 (judged at Z50 it would pass there);
+    # top 5 passes (with every zone full height it was refused)
+    ("leftover_at_g28", "cases/leftover_at_g28.cfg",
+     ["KRAP_SET ENABLE=0 ZONE=tall", "G28", "G1 Z50 F600",
+      "G1 X100 Y100 F6000", "KRAP_SET ENABLE=1 ZONE=tall",
+      "SET_KINEMATIC_POSITION CLEAR_HOMED=Z", "G28 Y"],
+     ("fail", "homing Y at X100.00 would cross red zone 'tall'",
+      "(the home was stopped")),
+    ("leftover_at_g28_low", "cases/leftover_at_g28_low.cfg",
+     ["KRAP_SET ENABLE=0 ZONE=tall", "G28", "G1 Z50 F600",
+      "G1 X100 Y100 F6000", "KRAP_SET ENABLE=1 ZONE=tall",
+      "SET_KINEMATIC_POSITION CLEAR_HOMED=Z", "G28 Y"], "pass"),
+    ("lift_rename_macro", "cases/lift_rename_macro.cfg", ["G28"], "pass"),
+    ("lift_y_first", "cases/lift_y_first.cfg", ["G28"],
+     {"mainline": "skip", "kalico": "pass"}),
 ]
 
 
