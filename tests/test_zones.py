@@ -1,5 +1,6 @@
 """The move check, zone parsing, a mesh with KRAP off, the config-time QGL
-plan, unreadable data files, and the purge's G-code offset shift."""
+plan, unreadable data files, the purge's G-code offset shift and its SVG
+path parser."""
 import copy
 import importlib
 import json
@@ -116,3 +117,11 @@ def test_purge_shift_takes_out_the_gcode_offset():
         "G1 X8.000 Y23.000 E1.5 F600"
     assert krap_purge._shift_xy("G1 Z0.2 F600", 2, -3) == "G1 Z0.2 F600"
     assert krap_purge._shift_xy("M83", 2, -3) == "M83"
+
+
+def test_svg_numbers_after_close_are_an_error_not_a_hang():
+    # used to loop forever, freezing Klipper during PURGE_KRAP
+    with pytest.raises(ValueError):
+        krap_purge._path_strokes("M0 0 L10 0 L10 10 Z 5 5")
+    # a new command after Z is fine
+    assert len(krap_purge._path_strokes("M0 0 L10 0 L10 10 Z M20 0 L30 0")) == 2

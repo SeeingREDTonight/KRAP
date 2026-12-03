@@ -413,6 +413,10 @@ def _path_strokes(d):
             cur.extend(_arc_to(pos, v[0], v[1], v[2], int(v[3]), int(v[4]),
                                e))
             pos, last_ctrl = e, None
+        else:
+            # numbers after Z: nothing would read them, and the loop would
+            # never move on
+            raise ValueError("SVG path has numbers after '%s'" % cmd)
         prev_cmd = cmd
     return [s for s in strokes if len(s) > 1]
 
