@@ -44,6 +44,13 @@ TIMEOUT = 120
 # Every pass also needs the log to show KRAP's move check installed. No run
 # may log an "Internal error" or an "Unknown command" (a command that never
 # ran).
+# The backstop's whole refusal of Y's home at X0 across 'bed_clip' (one
+# line): the axis, the zone and the backstop's suffix in one substring
+BED_CLIP_BACKSTOP = (
+    "KRAP: homing Y at X0.00 would cross red zone 'bed_clip' (X-..20.00);"
+    " move X out of that range first, or set homing_clearance: move with"
+    " homing_clearance_axes: y (the home was stopped, so the motors are off;"
+    " home again)")
 CASES = [
     ("smoke", "cases/smoke.cfg",
      ["G28", "G1 X30 Y100 F6000", "KRAP_TEST_ASSERT_POS X=30 Y=100"],
@@ -156,15 +163,15 @@ CASES = [
     # (Red's main refuses this too: it judges Y's pass in 3D at Z0, inside
     # the clip)
     ("lift_no_szh", "cases/lift_no_szh.cfg", ["G28"],
-     ("fail", "(the home was stopped, so the motors are off; home again)")),
+     ("fail", BED_CLIP_BACKSTOP)),
     ("lift_top_above", "cases/lift_top_above.cfg", ["G28"],
-     ("fail", "(the home was stopped, so the motors are off; home again)")),
+     ("fail", BED_CLIP_BACKSTOP)),
     # the Z left over after motors off isn't trusted: judged at Z50, the
     # clip would let Y's home run
     ("leftover_no_szh", "cases/lift_no_szh.cfg",
      ["KRAP_SET ENABLE=0 ZONE=bed_clip", "G28", "G1 Z50 F600", "M84",
       "KRAP_SET ENABLE=1 ZONE=bed_clip", "G28"],
-     ("fail", "(the home was stopped, so the motors are off; home again)")),
+     ("fail", BED_CLIP_BACKSTOP)),
     # Z unhomed at a left-over Z50: the check at G28 judges at the lift
     # (Z10). Top 20 is refused at G28 (judged at Z50 it would pass there);
     # top 5 passes (with every zone full height it was refused)
@@ -181,6 +188,14 @@ CASES = [
     ("lift_rename_macro", "cases/lift_rename_macro.cfg", ["G28"], "pass"),
     ("lift_y_first", "cases/lift_y_first.cfg", ["G28"],
      {"mainline": "skip", "kalico": "pass"}),
+    # Per zone, as the move check: a zone counts once the axes it limits are
+    # homed. [homing_override] marks Z homed and lifts Z, then homes X with Y
+    # unknown; the full-depth bar doesn't limit Y, so X's home is judged
+    # against it from its travel limit (X250)
+    ("perzone_override_low", "cases/override_low_bar.cfg", ["G28"],
+     ("fail", "(the home was stopped, so the motors are off; home again)")),
+    ("perzone_override_high", "cases/override_high_bar.cfg", ["G28"],
+     "pass"),
 ]
 
 

@@ -95,7 +95,7 @@ def test_backstop_off_when_disabled():                    # Review Focus 2
 
 def test_backstop_fault_fails_closed(monkeypatch):
     k, p, th = homed_krap([POST], (40, 100, 5))
-    monkeypatch.setattr(k, "_home_sweep", lambda *a: (_ for _ in ()).throw(ValueError("boom")))
+    monkeypatch.setattr(k, "_home_sweep", lambda *a, **k: (_ for _ in ()).throw(ValueError("boom")))
     with pytest.raises(p.command_error) as e:
         p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[1]])
     assert "the homing check failed (boom)" in str(e.value) and "KRAP_SET ENABLE=0" in str(e.value)
@@ -518,7 +518,8 @@ def test_backstop_judges_at_the_lift_only_if_it_happened():
         k._lift_z = lift
         p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[1]])
     begin(10.0, 10.0)                                         # at the lift: the clip's top 5 is below
-    for lift, z in ((10.0, 50.0), (None, 10.0)):              # the lift didn't happen / no lift: full height
+    # the lift didn't happen / no lift / a NaN reported Z: full height
+    for lift, z in ((10.0, 50.0), (None, 10.0), (10.0, float("nan"))):
         with pytest.raises(fakes.CommandError) as e:
             begin(lift, z)
         assert str(e.value).startswith("KRAP: homing Y at X0.00 would cross red zone 'bed_clip'")
@@ -608,3 +609,41 @@ def test_move_mode_known_path_at_the_lift():
     with pytest.raises(p.command_error, match="Z is not homed, so X can't be moved clear of red zone 'post'"):
         p.lookup_object("gcode").run_script_from_command("G28 Y")
     assert szh.calls == [] and th.moves == []
+
+# ---- per zone: a zone counts once the axes it limits are homed (Red's _homed) ---------
+BAR = box("bar", x=(100, 140), z=(None, 8))                   # full depth: no Y bounds
+
+def x_sweep(zone, homed, z, ini=fakes.BASE_INI):
+    """_home_sweep's zone for a home of X from X0 Y0 at Z z, with `homed` homed."""
+    k, p, th = homed_krap([copy.copy(zone)], (0, 0, z), homed=homed, ini=ini)
+    return k._home_sweep(0, th.get_kinematics().rails[0], th.get_position(), homed)[0]
+
+def test_sweep_judges_a_zone_once_the_axes_it_limits_are_homed():
+    assert x_sweep(BAR, "z", 5).name == "bar"                 # limits X and Z: Z homed, X homing
+    assert x_sweep(BAR, "z", 10) is None                      # above its top
+    assert x_sweep(box("post", x=(100, 140), y=(200, None)), "z", 5) is None   # limits Y: not judged
+    zonly = box("zonly", z=(None, 8))
+    assert x_sweep(zonly, "z", 5).name == "zonly"
+    assert x_sweep(zonly, "", 5) is None                      # Z unhomed: not judged
+
+def test_zone_limited_only_by_the_homing_axis_is_judged_cold():
+    hit = x_sweep(box("xonly", x=(100, 140)), "", 0)          # sweep from X250, nothing homed
+    assert hit is not None and hit.name == "xonly"
+
+def test_backstop_refuses_a_full_depth_bar_with_y_unhomed():
+    k, p, th = homed_krap([copy.copy(BAR)], (0, 0, 5), homed="z")
+    with pytest.raises(p.command_error) as e:
+        p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[0]])
+    assert str(e.value).startswith("KRAP: homing X at Y0.00 would cross red zone 'bar'")
+    assert str(e.value).endswith("(the home was stopped, so the motors are off; home again)")
+    k, p, th = homed_krap([copy.copy(BAR)], (0, 0, 10), homed="z")
+    p.send_event("homing:home_rails_begin", None, [th.get_kinematics().rails[0]])
+    assert k._xy_home_axis == 0                               # passed: the home goes on
+
+def test_require_homed_xyz_judges_per_zone_while_z_is_unhomed():
+    ini = fakes.BASE_INI.replace("[krap]", "[krap]\nrequire_homed: xyz")
+    k, p, th = homed_krap([copy.copy(POST)], (100, 100, 0), homed="xy", ini=ini)
+    assert k._home_sweep(1, th.get_kinematics().rails[1], th.get_position(), "xy")[0].name == "post"
+    clip = box("clip", x=(60, 150), y=(200, None), z=(None, 5))   # limits Z: needs Z homed
+    k, p, th = homed_krap([clip], (100, 100, 0), homed="xy", ini=ini)
+    assert k._home_sweep(1, th.get_kinematics().rails[1], th.get_position(), "xy")[0] is None
