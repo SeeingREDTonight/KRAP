@@ -47,7 +47,8 @@ def fake_orca(values, updates, notes):
     orca.PluginResult = types.SimpleNamespace(RecoverableError=2)
     orca.LifecycleEvent = types.SimpleNamespace(
         PresetSelected="PresetSelected", SliceStarted="SliceStarted",
-        PlateSelected="PlateSelected")
+        PlateSelected="PlateSelected", NewProject="NewProject",
+        ProjectOpened="ProjectOpened")
     orca.script = types.SimpleNamespace(ScriptPluginCapabilityBase=object)
     orca.base = object
     orca.plugin = lambda cls: cls
@@ -55,6 +56,7 @@ def fake_orca(values, updates, notes):
     orca.request_permissions = lambda **kw: None
     bundle = Bundle(values)
     orca.host = types.SimpleNamespace(
+        plater=lambda: object(),
         preset_bundle=lambda: bundle,
         preset=types.SimpleNamespace(printer=types.SimpleNamespace(
             update=lambda k, v: updates.append((k, v)))),
@@ -274,3 +276,46 @@ def test_profile_key_only_goes_to_the_profile_host(monkeypatch):
     _, _, asked = run(monkeypatch, values, reply(VOLS),
                       config={"printer_url": "http://b", "api_key": "k"})
     assert asked == [("http://b", "k")]
+
+
+def test_a_match_is_silent(monkeypatch):
+    p = Plugin(monkeypatch, {"print_host": "a", "bed_exclude_volumes": VOLS},
+               [reply(VOLS)])
+    p.cap.on_load()
+    wait_idle(p.cap.syncer)
+    assert p.notes == [] and p.updates == []
+
+
+def test_startup_notice_is_repeated_once_only(monkeypatch):
+    p = Plugin(monkeypatch, {"print_host": "a"}, [reply(VOLS)])
+    repeats = []
+    monkeypatch.setattr(p.mod, "repeat_notice", lambda m: repeats.append(m))
+    p.cap.on_load()
+    wait_idle(p.cap.syncer)
+    for th in threading.enumerate():
+        if th.name == "krap-note":
+            th.join(5)
+    assert len(p.notes) == 1 and repeats == [p.notes[0][1][len("KRAP: "):]]
+    p.mod.fetch = lambda url, key: reply(VOLS + "|1x1,2x1,2x2,1x2")
+    p.cap.on_lifecycle_event(p.mod.orca.LifecycleEvent.SliceStarted, None)
+    wait_idle(p.cap.syncer)
+    assert len(p.notes) == 2 and len(repeats) == 1   # later sets: no repeats
+
+
+def test_repeat_notice(monkeypatch):
+    p = Plugin(monkeypatch, {}, [None])
+    p.mod.repeat_notice("hi", pauses=(0, 0))
+    assert p.notes == [("info", "KRAP: hi")] * 2
+
+
+def test_notification_waits_for_orca_window(monkeypatch):
+    p = Plugin(monkeypatch, {"print_host": "a"}, [reply(VOLS)])
+    calls = []
+
+    def plater():
+        calls.append(1)
+        if len(calls) < 3:
+            raise RuntimeError("Plater is not available")
+    p.mod.orca.host.plater = plater
+    p.mod.notify("hi")
+    assert len(calls) == 3 and p.notes == [("info", "KRAP: hi")]

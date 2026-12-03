@@ -37,7 +37,15 @@ TIMEOUT = 10
 ASK_WAIT = 120          # s to wait for the user to answer Orca's network prompt
 ASK_POLL = 3
 
+# one line per sync, in Orca's log folder (python_*.log: Orca tees stderr)
 log = logging.getLogger("krap_orca")
+if not log.handlers:
+    _h = logging.StreamHandler()
+    _h.setFormatter(logging.Formatter("%(asctime)s %(name)s: %(message)s"))
+    log.addHandler(_h)
+    log.setLevel(logging.INFO)
+    log.propagate = False
+STARTUP_REPEATS = (5, 10, 15)   # s between repeats of a startup notice
 
 
 def normalize_url(url):
@@ -171,6 +179,10 @@ class AutoSync:
         self.lock = threading.Lock()
         self.busy = self.again = False
         self.last_fail = None   # each failure is shown once, not every slice
+        # Orca clears its notices while it starts up (a new project does),
+        # so a notice from the first sync is repeated a few times; the same
+        # text merges into one notice rather than stacking
+        self.first = True
 
     def trigger(self):
         with self.lock:
@@ -196,9 +208,15 @@ class AutoSync:
                         continue
                     log.exception("KRAP sync failed")
                     break
-                log.info("KRAP sync: %s: %s", kind, msg)
+                # set and fail only: "same" runs at every slice
+                (log.info if kind in ("set", "fail") else log.debug)(
+                    "KRAP sync: %s: %s", kind, msg)
                 if kind == "set" or (kind == "fail" and msg != self.last_fail):
                     notify(msg, warn=kind == "fail")
+                if kind == "set" and self.first:
+                    threading.Thread(target=repeat_notice, args=(msg,),
+                                     name="krap-note", daemon=True).start()
+                self.first = False
                 self.last_fail = msg if kind == "fail" else None
                 break
             with self.lock:
@@ -209,6 +227,20 @@ class AutoSync:
 
 
 def notify(text, warn=False):
+    # Orca 2.5.1 shows a toast on its plater without checking it exists, and
+    # the plater comes after the plugins load: wait for it (host.plater()
+    # raises until then)
+    deadline = time.monotonic() + ASK_WAIT
+    while True:
+        try:
+            orca.host.plater()
+            break
+        except Exception:
+            if time.monotonic() >= deadline:
+                log.warning("KRAP: no Orca window for the notification")
+                return
+            time.sleep(ASK_POLL)
+    log.info("notice: %s", text)
     try:
         levels = orca.host.ui.NotificationLevel
         orca.host.ui.push_notification(
@@ -216,6 +248,12 @@ def notify(text, warn=False):
             else levels.RegularNotificationLevel, "KRAP: " + text)
     except Exception:
         log.exception("KRAP: notification failed")
+
+
+def repeat_notice(text, pauses=STARTUP_REPEATS):
+    for s in pauses:
+        time.sleep(s)
+        notify(text)
 
 
 def fail(message):

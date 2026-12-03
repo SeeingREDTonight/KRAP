@@ -38,7 +38,7 @@ Copying and pasting gets old if your zones change. The OrcaSlicer helper plugin 
 
 **It runs by itself** when Orca starts, when you pick a printer, and whenever slicing starts. If the printer's address answers with KRAP, its zones go into the printer profile. A printer without KRAP is left alone, quietly. The first time, Orca asks whether the plugin may reach your printer: allow it, and the sync carries on.
 
-When the zones change, Orca shows a notice and the printer profile gets an unsaved change. Save the profile to keep them. If they already match, nothing happens.
+When the zones change, Orca shows a notice and the printer profile gets an unsaved change. Save the profile to keep them. If they already match, it stays quiet.
 
 To sync by hand, or to see why it isn't working, run **Pull red zones from KRAP** in the Plugins window. To stop the automatic sync, set `auto_sync` to `false` in the plugin's **Config** tab.
 
