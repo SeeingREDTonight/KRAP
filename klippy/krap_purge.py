@@ -609,12 +609,12 @@ class KrapPurge:
         self.retract = config.getfloat("retract", 0.5, minval=0.)
         self.scale_size = config.getboolean("scale_size", False)
         self.scale_time = config.getboolean("scale_time", False)
-        self.size_range = self._pair(config.get("size_range", "30, 250"),
-                                     "size_range")
-        self.time_range = self._pair(config.get("time_range", "15, 480"),
-                                     "time_range")
-        self.scale_range = self._pair(config.get("scale_range", "0.7, 1.3"),
-                                      "scale_range")
+        self.size_range = config.getfloatlist(
+            "size_range", (30., 250.), count=2)
+        self.time_range = config.getfloatlist(
+            "time_range", (15., 480.), count=2)
+        self.scale_range = config.getfloatlist(
+            "scale_range", (0.7, 1.3), count=2)
         self.kamp_aliases = config.getchoice(
             "kamp_aliases", {"auto": "auto", "force": "force", "off": "off"},
             "auto")
@@ -637,13 +637,6 @@ class KrapPurge:
             self.gcode.register_command(cmd, fn, desc=desc)
 
     # -- config helpers
-    @staticmethod
-    def _pair(txt, name):
-        v = [float(a) for a in txt.split(",")]
-        if len(v) != 2:
-            raise ValueError("KRAP: %s needs two numbers" % name)
-        return tuple(v)
-
     def _xy(self, txt, name, runtime=False):
         try:
             v = [float(a) for a in txt.split(",")]

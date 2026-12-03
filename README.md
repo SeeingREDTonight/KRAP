@@ -387,7 +387,7 @@ Either way, a refusal stops the script or macro at that `G28`, and whatever it d
 
 Everything lives in `krap/krap.cfg`. Every `[krap]` option is optional.
 
-**One folder for everything KRAP.** KRAP keeps all its files in the `krap/` folder next to `krap.cfg`: the QGL and mesh logs (`krap_qgl.json`, `krap_mesh.json`), speed test results (`krap_scan_speed.csv` / `.json`) and the slicer and CAD exports. Nothing ends up loose in your config folder. Files left loose by older versions are moved in at startup (never over a file that's already there). `data_folder:` in `[krap]` changes the folder; it's relative to the config folder.
+**One folder for everything KRAP.** KRAP keeps all its files in the `krap/` folder next to `krap.cfg`: the QGL and mesh logs (`krap_qgl.json`, `krap_mesh.json`) and the slicer and CAD exports. Nothing ends up loose in your config folder. Files left loose by older versions are moved in at startup (never over a file that's already there). `data_folder:` in `[krap]` changes the folder; it's relative to the config folder.
 
 ```ini
 [krap]
@@ -403,6 +403,7 @@ Everything lives in `krap/krap.cfg`. Every `[krap]` option is optional.
 #mesh_max_temp_diff: 0    # bed C; ...or made at a different bed temperature (0 = off)
 #mesh_stale_action: warn  # warn, error (stop the macro) or rescan
 #qgl_log: False           # log QGL runs (needed to learn the gantry corners)
+#qgl_data_file:           # where the QGL log is kept (default: krap/krap_qgl.json)
 #resonance_z: 20          # Z for [resonance_tester] probe_points: krap
 #homing_clearance: refuse     # refuse | move
 #homing_clearance_axes:       # move mode only, and required there: the one axis (x or y)
@@ -510,58 +511,15 @@ Beacon users keep Beacon's features: multiple passes (`mesh_runs`), averaging, z
 
 Adaptive meshes made by Klipper or Beacon aren't saved as a profile. When KRAP has to work out the adaptive area itself (probes that can't do it safely on their own), the mesh is kept as `krap_adaptive` so it doesn't replace `default`. `SAVE_CONFIG` then saves it too; remove it with `BED_MESH_PROFILE REMOVE=krap_adaptive` if you don't want it.
 
-### Finding your fastest accurate scan speed
+### Scan tests (scan-lab branch)
 
-`KRAP_SCAN_SPEED_TEST` works out how fast your scanning probe (Beacon, or a `rapid_scan` probe) can scan before the mesh gets less accurate:
+The scanning-probe experiments are kept out of KRAP itself, in `klippy/krap_lab.py` on the [`scan-lab` branch](https://github.com/SeeingREDTonight/KRAP/tree/scan-lab): `KRAP_SCAN_SPEED_TEST` (the fastest scan speed that still matches a slow scan), `KRAP_SCAN_TEST` (scan direction, overlap, height, acceleration, bed warping, probe drift) and `KRAP_MESH_DENSITY` (how many mesh points a bed really needs). Put `krap_lab.py` next to `krap.py` and KRAP adds those commands at the next restart; that branch's README describes them.
 
-1. It scans a test area in the middle of the bed twice, slowly (`REF_SPEED`, 20 mm/s). The area is up to 200 × 120 mm, always inside the zone-safe mesh area, and includes your `zero_reference_position`. The difference between the two slow scans is your probe's own noise.
-2. It scans the same area at rising speeds (50 mm/s up to your `max_velocity`) and compares each scan with the average of the two slow ones.
-3. Before judging, it removes drift: an overall height offset and any tilt across the area. Over the minutes the test takes, temperatures change and the toolhead, gantry and bed move a little. That shows up as offset and tilt and has nothing to do with speed.
-4. A speed passes if what's left is under `TOLERANCE` (0.010 mm RMS, or twice the probe's noise if that's bigger), both overall and at the row ends where the toolhead turns round, with no point off by more than `MAX_DEVIATION` (0.025 mm).
-5. It recommends the fastest speed where every speed up to it passed, for `speed:` in `[bed_mesh]`.
+### Mesh shape and comparing meshes
 
-The defaults are set for printing. A good first layer has a margin of roughly ±0.02 mm, so a scan that's a few microns off makes no visible difference. A good scanning probe often passes at every speed, and then the speed comes down to how long you want meshes to take and how hard you're happy for the toolhead to turn round at the row ends. Lower `TOLERANCE` and `MAX_DEVIATION` if you want to see where the probe's own limit is.
+**Comparing meshes on the KRAP page.** On the heightmap card, tick *compare two meshes* and pick two profiles, for example today's `default` minus last week's. The map then shows the difference (red higher, blue lower, on a scale centred on zero) with RMS, worst point, offset removed, tilt, scan lag and RMS without tilt.
 
-Home first and let things settle (bed at temperature for a few minutes, nozzle either cold or held at a steady temperature) so there's less drift. The test takes a few minutes, mostly the slow scans. Your loaded mesh is restored afterwards.
-
-**Results.** The console gets one line per speed: pass or FAIL, then the average and maximum height difference from the slow scans (in mm, drift removed), with the maximum also shown as a percentage of a 0.2 mm layer to put it in scale (`LAYER_HEIGHT=` changes the layer it compares against; it doesn't affect pass or fail). Then you get the recommendation, and a note if the surface drifted noticeably during the test. The details go to two files in the `krap/` folder:
-
-- `krap_scan_speed.csv`, one row per scan, ready for a spreadsheet: pass/fail, average, max, RMS overall, at the row ends and in the middle, offset, tilt X/Y, scan lag, scan time, the probe's sample counts, and bed, nozzle and Beacon coil temperatures at the start and end.
-- `krap_scan_speed.json`, the same plus every scan's full height matrix.
-
-What the extra columns mean:
-
-- **offset**: the whole surface moved up or down. Normal sensor drift.
-- **tilt X / Y**: the difference slopes across the area, usually from things warming up or cooling down. If the drift check (below) shows a similar tilt, it's drift, not speed.
-- **row ends / middle**: error where the toolhead turns round at the end of each row versus along the straight part. Row ends usually get worse first as speed rises.
-- **scan lag**: the readings land a little after the point they were taken at, so alternate rows (scanned in opposite directions) shift opposite ways. A lag that grows steadily with speed is a real speed limit. If it jumps around, it's noise.
-
-Unless you add `DRIFT_CHECK=0`, the test finishes with one more slow scan, `krap_speed_ref_end`. Comparing it with the first slow scans shows how much things moved during the test, with no speed involved.
-
-**Chart on the KRAP page.** After a test, a *Scan speed test* card appears on the KRAP page (until the next restart). It plots average, max, row-end and middle error against speed, with the pass limits and the recommended speed marked. Hover a speed to see its numbers, or click it to open its heightmap difference in the compare view.
-
-Every scan is kept for the session as its own mesh profile: `krap_speed_ref_a` and `krap_speed_ref_b` (the slow scans), then `krap_speed_0050`, `krap_speed_0075` and so on. A new test replaces them. They'd be written into `printer.cfg` by `SAVE_CONFIG`, so remove them first with `KRAP_SCAN_SPEED_TEST CLEAR=1`.
-
-**Comparing meshes on the KRAP page.** On the heightmap card, tick *compare two meshes* and pick two profiles, for example `krap_speed_0500` minus `krap_speed_ref_a`. The map then shows the difference (red higher, blue lower, on a scale centred on zero) with RMS, worst point, offset removed, tilt, scan lag and RMS without tilt. It works with any two saved meshes, not just speed test ones.
-
-Options: `SPEEDS=100,200,400` to choose speeds (or `SPEED_MIN=100 SPEED_MAX=1200 STEPS=8` for an even spread), `REF_SPEED=`, `TOLERANCE=`, `MAX_DEVIATION=`, `WIDTH=`/`HEIGHT=` for the test area, and `ROWS=`. Speeds the toolhead can't reach within each row, because of your acceleration, are flagged, since they weren't really tested at full speed.
-
-### Mesh experiments
-
-A few more tests for anyone curious about how far a scanning probe can be pushed. They all scan the same test area as the speed test, compare against slow reference scans with drift (offset and tilt) removed, print one line per result with the average and maximum difference (and the maximum as a share of a 0.2 mm layer), and write `krap_scan_test_<name>.csv` / `.json` to the `krap/` folder. The results also appear in a *Mesh experiments* card on the KRAP page until the next restart. Every scan is kept as a `krap_test_*` mesh for the compare view; `KRAP_SCAN_TEST CLEAR=1` removes them before `SAVE_CONFIG`.
-
-- **`KRAP_SCAN_TEST TEST=direction`** (Beacon only): scans along X, then along Y, then both again, at your mesh speed (`SPEED=` to change). It reports each direction on its own, X twice averaged, X and Y crossed, and all four averaged, plus how much the X and Y passes disagree. An error that depends on direction (a reading delay, say) flips sign between them, so crossing should beat scanning the same way twice if there's any to cancel. The area is kept 10 mm further inside the safe area, because Beacon's turns overshoot the area a little in whichever direction it's scanning.
-- **`KRAP_SCAN_TEST TEST=overlap`**: one run at your mesh speed, then 2 runs at twice the speed and 3 runs at three times (about the same time each), with a single run at those speeds for comparison. `RUNS=1,2,4` picks the run counts. Beacon reverses its path on every other run and takes the median of all readings at each point, so it cancels direction errors as well as averaging noise. On `rapid_scan` probes KRAP averages separate scans itself.
-- **`KRAP_SCAN_TEST TEST=height`**: scans at your normal height, half a millimetre lower and a millimetre higher (`HEIGHTS=1.5,3` to choose), then at the normal height again to measure repeat noise. If the probe's distance model is slightly off, the bed's shape reads a little larger or smaller at different heights: the test fits that as a percentage ("features read +1.2% larger") and shows what's left once it's taken out. Heights outside the probe's calibrated range are skipped. On Beacon it changes `trigger_distance` for the scan only; on `rapid_scan` probes give `HEIGHTS=normal,other,...` and it uses `HORIZONTAL_MOVE_Z`.
-- **`KRAP_SCAN_TEST TEST=accel`**: the same fast scan at several acceleration limits, at your mesh speed or `SPEED=`. By default it tests 2000, 5000, 10000 and 20000 below your current limit, plus the limit itself; `ACCELS=3000,6000` picks them, or `ACCEL_MIN=2000 STEPS=10` spreads 10 evenly up to your limit (`ACCEL_MAX=` to stop lower). For each it reports how far the toolhead travels before it reaches full speed (the same again to stop), and how much of each row runs at full speed, or the top speed it actually reaches when the rows are too short. The time is each whole scan, to weigh accuracy against time. Acceleration mostly changes the error at the row ends, where the toolhead turns round, so each line also gives the row-end and middle error separately, plus a note when the toolhead barely reaches full speed along a row. Your acceleration limit is put back afterwards, even if a scan fails.
-  Acceleration mostly affects scan accuracy along the whole row, and above about 10000 the time saved gets small. To scan at a lower acceleration than you print with, set `mesh_accel` in `[krap]`: every `BED_MESH_CALIBRATE` that goes through KRAP runs at that acceleration and puts yours back afterwards (even if the mesh fails). The scan tests use the acceleration set at the time, so the accel test can vary it.
-- **`KRAP_SCAN_TEST TEST=warp`**: how the bed and frame change shape as they heat. Start it right after you start heating, or give `BED_TEMP=` and it sets the bed and starts the clock. It makes a quick, coarse scan of the whole safe area (5 rows; `ROWS=` to change) every `INTERVAL` minutes (3), and in between parks the probe up at `PARK_Z` (50) over the corner of travel furthest from the bed, so the probe itself warms as little as possible. Each line shows how much the shape changed since the last scan (offset left out: Z homing takes care of the whole bed moving). It stops once the shape has changed less than `TOLERANCE` (0.010 mm) since both of the previous two scans, or at `MAX_TIME` (45 minutes), and reports how long a soak it takes before a mesh stays within tolerance. The probe's temperature is logged too; if it still warmed noticeably, run `TEST=probe` to see how much of the change that explains. The KRAP page charts how far off a mesh made at each time would be by the end. Klipper can't stop a running command short of an emergency stop, which is why `MAX_TIME` is there.
-- **`KRAP_SCAN_TEST TEST=probe`** (Beacon with contact mode): Beacon's reading against the truth as its coil warms. The nozzle hovers at `HOVER` (your scan height) with the probe over one spot (the zero reference, or `X=` `Y=`), and KRAP reads it every `INTERVAL` seconds (10). Every `STEP` degrees (5) of coil temperature it does a contact tap on that same spot, which measures the real distance; reading minus real distance is the probe's own drift, with the bed and frame moving taken out. It stops when the coil temperature levels off (less than 1 °C over `STABLE_TIME`, 5 minutes) or at `MAX_TIME` (60), and reports the drift in µm per °C and as a share of a layer, with a chart on the KRAP page. Run it after `TEST=warp` has settled, with the bed hot and the nozzle cold: contact taps need the hotend below Beacon's limit, and KRAP refuses to start within 10 °C of it. Beacon's own temperature compensation is part of what's measured. Each tap is Beacon's own contact probe: it taps `SAMPLES` times and retries when they spread wider than `SAMPLES_TOLERANCE` (both from your Beacon config unless you give them); the test shows how closely each tap's samples agreed and any retries, so you can see how good the reference is. If a tap fails for good, the test stops with Beacon's error but keeps and writes everything measured up to then (the warp test does the same).
-- **`KRAP_MESH_DENSITY [PROFILE=]`** works out how many points a mesh really needs, without scanning. It takes a dense saved mesh (yours, or make one with `BED_MESH_CALIBRATE PROBE_COUNT=51,71 PROFILE=dense`), thins it out to wider spacings, and uses Klipper's own interpolation to measure how far each thinner mesh lands from the measured points. It checks two cases: rows only (for scanning probes, points along a row cost almost nothing, rows cost time) and both directions (for probes that tap each point). It recommends the widest spacing where it and every finer one keep 99% of points within `TOLERANCE` (0.010 mm), with a rough scan time. Slope-filled points are left out of the scoring.
-
-- **`KRAP_MESH_SHAPE [PROFILE=] [NOTE=]`** splits a saved mesh into tilt (left to right, front to back), bow along X and along Y (edges against the middle), twist (the saddle that frame or gantry racking makes) and whatever's left, all in mm. It doesn't scan. Each run adds a line to `krap_mesh_shape.csv`, so you can compare before and after changing the gantry, the bed mounting and so on; `NOTE=` (one word) labels the run. Slope-filled points are left out.
-
-On the compare view, points KRAP filled in (in either mesh) are now left out of the numbers too, so the extrapolated corners don't count as the "worst" point.
+- **`KRAP_MESH_SHAPE [PROFILE=] [NOTE=]`** splits a saved mesh into tilt (left to right, front to back), bow along X and along Y (edges against the middle), twist (the saddle that frame or gantry racking makes) and whatever's left, all in mm. It doesn't scan. Each run adds a line to `krap_mesh_shape.csv`, so you can compare before and after changing the gantry, the bed mounting and so on; `NOTE=` (one word) labels the run. Slope-filled points are left out. Points KRAP filled in (in either mesh) are left out of the numbers, so the extrapolated corners don't count as the "worst" point.
 
 ---
 
@@ -630,6 +588,8 @@ Change the preferences with `side` (front, back, left, right, any), `align` (`be
 | `excit3d` | the Excit3D logo: nozzle, lettering and swoosh, `svg_size` wide (30 mm, about 53 mm of filament) | bigger (`svg_scale`) | bigger (`svg_scale`) |
 
 With scaling off, the line and squiggle are `amount` long (30 mm, like KAMP), and everything else is the middle size.
+
+The line puts down `line_extrusion` mm of filament per mm (1.0). The squiggle's zigzags are `squiggle_height` tall (4 mm) and `squiggle_pitch` long (4 mm per full zigzag).
 
 `svg` draws every outline in the file (paths, polygons, circles, rectangles and so on, with transforms), scaled so its largest side is `svg_size` mm. That's how to purge a printer logo: export it as an SVG and point `svg_file` at it.
 
@@ -714,10 +674,7 @@ The page only uses Moonraker's normal printer API. If it says Moonraker refused 
 | `KRAP_QGL_LOG [COUNT=n]` | recent QGL runs and the Z motor slack check |
 | `KRAP_PARKING` | park at the start of the planned purge (KAMP: `SMART_PARK`) |
 | `PURGE_KRAP [SHAPE=] [SIDE=] [DIRECTION=] [LOCATION=x,y] [PRINT_TIME=] [PREVIEW=1]` | adaptive purge next to the print (KAMP: `LINE_PURGE`) |
-| `KRAP_SCAN_SPEED_TEST [SPEEDS= or SPEED_MIN= SPEED_MAX= STEPS=] [REF_SPEED=] [TOLERANCE=] [MAX_DEVIATION=] [DRIFT_CHECK=] [LAYER_HEIGHT=]` | find the fastest scan speed that still matches a slow scan; keeps each scan as a `krap_speed_*` mesh (`CLEAR=1` removes them); writes details to `krap_scan_speed.csv` and `.json`, and a chart on the KRAP page |
 | `KRAP_CENTER [TARGET=bed\|travel]` | move the toolhead to the Z homing spot (bed centre) or the centre of travel, around the zones |
-| `KRAP_SCAN_TEST TEST=direction\|overlap\|height\|accel\|warp\|probe` | mesh experiments: X vs Y passes, more runs at higher speed, scan height, scan acceleration, bed warping as it heats, probe drift as it warms; `CLEAR=1` removes the `krap_test_*` meshes |
-| `KRAP_MESH_DENSITY [PROFILE=] [TOLERANCE=]` | how many mesh points are really needed, worked out from a dense saved mesh |
 | `KRAP_MESH_SHAPE [PROFILE=] [NOTE=]` | split a saved mesh into tilt, bow, twist and the rest; keeps a history in `krap_mesh_shape.csv` |
 | `KRAP_ZONE_TOUR ZONE= [CLEARANCE=5] [Z=10] [SPEED=20] [PAUSE=2]` | trace round one zone, `CLEARANCE` mm outside it, pausing at each corner, to check it by eye |
 | `KRAP_EXPORT` | write the zones as OrcaSlicer collision volumes, a slicer bed shape and bed model, and CAD keep-out files into the `krap/` folder |
