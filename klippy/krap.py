@@ -213,6 +213,12 @@ REFUSE_G28 = ("KRAP: homing %s at %s%.2f would cross red zone '%s' (%s);"
               " move with homing_clearance_axes: %s")
 REFUSE_BACKSTOP = REFUSE_G28 + (" (the home was stopped, so the motors are"
                                 " off; home again)")
+# The same for a zone with no bound on B, which moving B can't clear: A,
+# zone, its bounded ranges (e.g. X100.00..140.00 Z-..8.00), B
+REFUSE_SPAN_G28 = ("KRAP: homing %s would cross red zone '%s' (%s), which"
+                   " spans all of %s")
+REFUSE_SPAN_BACKSTOP = REFUSE_SPAN_G28 + (" (the home was stopped, so the"
+                                          " motors are off; home again)")
 # Anything but a command_error inside the homing check: refuse (fail safe)
 FAULT = ("KRAP: the homing check failed (%s); homing refused. KRAP_SET"
          " ENABLE=0 turns the red zones off")
@@ -243,8 +249,16 @@ HOMING_Z_HOP_SPEED = 15.        # mm/s, [safe_z_home]'s default z_hop_speed
 
 
 def refuse_text(template, axis, pos, zone):
-    """REFUSE_G28 or REFUSE_BACKSTOP for a home of axis (0 or 1) at pos."""
+    """REFUSE_G28 or REFUSE_BACKSTOP for a home of axis (0 or 1) at pos;
+    REFUSE_SPAN_* instead when the zone has no bound on the other axis."""
     b = 1 - axis
+    if zone.lo[b] == -INF and zone.hi[b] == INF:
+        span = (REFUSE_SPAN_BACKSTOP if template == REFUSE_BACKSTOP
+                else REFUSE_SPAN_G28)
+        ranges = " ".join(fmt_range(zone, i) for i in range(3)
+                          if (zone.lo[i], zone.hi[i]) != (-INF, INF))
+        return span % (AXES[axis].upper(), zone.name, ranges,
+                       AXES[b].upper())
     return template % (AXES[axis].upper(), AXES[b].upper(), pos[b],
                        zone.name, fmt_range(zone, b), AXES[b].upper(),
                        AXES[axis])
