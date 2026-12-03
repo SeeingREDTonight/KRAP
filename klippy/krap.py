@@ -161,6 +161,13 @@ def find_hit(zones, start, end, naxes=3):
     return None
 
 
+def limited_axes(zone):
+    """The axes a zone limits, as "xyz" letters: those with a configured
+    bound (before margin), counted as KRAP._homed counts them."""
+    return "".join(a for i, a in enumerate(AXES)
+                   if zone.cfg_lo[i] != -INF or zone.cfg_hi[i] != INF)
+
+
 def sweep_hit(zones, axis, a_start, a_end, pos, use_z, far_limit=None,
               lift_z=None):
     """The first zone a homing sweep along `axis` (0 or 1) from a_start to
@@ -2242,8 +2249,9 @@ class KRAP:
     def _check_move(self, move):
         # a pass of an X/Y home starts from a forced position the toolhead
         # isn't at: skipped. The backstop at home_rails_begin judges only
-        # the first pass, and only when the cross axis is known (every
-        # require_homed axis but the one homing); a later pass runs back
+        # the first pass, against the zones that count then (_home_sweep:
+        # all once every require_homed axis but the one homing is homed,
+        # else each zone whose limited axes are); a later pass runs back
         # along the retract, which is checked. (The kinematics' own check
         # still runs after this one.)
         if self._exempt_depth > 0:
@@ -2331,8 +2339,10 @@ class KRAP:
         """(zone, a_start, a_end) for a home of X or Y (axis 0 or 1): the
         zone its sweep from its start to its endstop would cross, or None.
         The start is the real position if the axis is homed, else its
-        travel limit away from the endstop. Not judged (None) unless every
-        require_homed axis but this one is in homed (homed_axes). With Z
+        travel limit away from the endstop. Every zone counts once every
+        require_homed axis but this one is in homed (homed_axes); before
+        that, as in the move check (_homed), only a zone whose limited axes
+        other than this one are all homed (None if there is none). With Z
         homed it is judged at pos's Z; without, at lift_z (safe_z_home's
         lift, see sweep_hit) if given, else with every zone full height."""
         info = rail.get_homing_info()
@@ -2343,9 +2353,15 @@ class KRAP:
         else:
             lo, hi = rail.get_range()
             a_start = far_limit = lo if info.positive_dir else hi
+        zones = self._homing_zones()
         if not (set(self.require_homed) - {AXES[axis]}) <= set(homed):
-            return None, a_start, a_end
-        zone = sweep_hit(self._homing_zones(), axis, a_start, a_end, pos,
+            # the axis homing counts as homed: the home marks it so at its
+            # forced start, which is what the move check sees in the pass
+            zones = [z for z in zones
+                     if set(limited_axes(z)) - {AXES[axis]} <= set(homed)]
+            if not zones:
+                return None, a_start, a_end
+        zone = sweep_hit(zones, axis, a_start, a_end, pos,
                          "z" in homed, far_limit,
                          None if "z" in homed else lift_z)
         return zone, a_start, a_end
@@ -2374,10 +2390,10 @@ class KRAP:
                 # moved Z since: Z still unhomed, at the lift Z
                 lift_z = self._lift_z
                 if (lift_z is None or "z" in homed
-                        or abs(pos[2] - lift_z) > 1e-6):    # float noise
+                        or not abs(pos[2] - lift_z) <= 1e-6):  # NaN: dropped
                     lift_z = None
                 zone, _start, _end = self._home_sweep(a, rail, pos, homed,
-                                                      lift_z)
+                                                      lift_z=lift_z)
                 if zone is not None:
                     raise self.printer.command_error(
                         refuse_text(REFUSE_BACKSTOP, a, pos, zone))
@@ -2470,9 +2486,10 @@ class KRAP:
         """Refuse a G28 before anything moves when an axis it homes would
         sweep through a red zone at the other axis's known position. An
         axis whose cross axis homes earlier in this G28 is left to the
-        backstop inside the home (_on_home_rails_begin). One whose cross
-        axis isn't homed can't be judged by anyone: the backstop needs it
-        homed too (under the default require_homed: xy). In move mode the
+        backstop inside the home (_on_home_rails_begin). So is one whose
+        cross axis isn't homed: the backstop judges it only against the
+        zones whose limited axes are homed, which leaves out every zone
+        that limits the cross axis (_home_sweep). In move mode the
         clearance axis goes to _g28_clearance instead."""
         if not self.enabled or not self._homing_supported:
             return
@@ -2500,11 +2517,13 @@ class KRAP:
                     continue
                 if kind != "known":
                     # B homes earlier in this G28: the backstop judges A at
-                    # B's real post-home position. B unknown: nobody can
-                    # judge A's home (the backstop needs B homed too)
+                    # B's real post-home position. B unknown: the backstop
+                    # judges A only against the zones whose limited axes
+                    # are homed, so none that limits B
                     continue
-                # Z unhomed: at the lift the home will run at, not the Z
-                # reported now (left over from before the lift)
+                # Z unhomed: at safe_z_home's lift if this G28 runs one
+                # (_lift_z set), not at the Z reported now; else every zone
+                # full height
                 zone, _start, _end = self._home_sweep(
                     a, self._xy_rails[a], pos, homed, lift_z=self._lift_z)
                 if zone is not None:
