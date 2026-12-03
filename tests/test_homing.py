@@ -610,6 +610,78 @@ def test_move_mode_known_path_at_the_lift():
         p.lookup_object("gcode").run_script_from_command("G28 Y")
     assert szh.calls == [] and th.moves == []
 
+# ---- Beacon's homing ([beacon] home_xy_position): its G28's lift and home order --------
+class FakeBeaconHelper(FakeSafeZHome):
+    """Beacon's BeaconHomingHelper as KRAP reads it: z_hop (home_z_hop, Beacon's default 0),
+    home_y_before_x, and cmd_G28, whose bound method a test registers as G28. cmd_G28 records
+    each call, then runs `during` with the command if set. It doesn't lift Z or home anything."""
+    def __init__(self, z_hop=0.0, home_y_before_x=False):
+        FakeSafeZHome.__init__(self, z_hop)
+        self.home_y_before_x = home_y_before_x
+
+BEACON_INI = fakes.BASE_INI + "\n[beacon]\nhome_xy_position: 125,125\nhome_z_hop: 10\n"
+
+def beacon_krap(zones, pos, homed, ini=BEACON_INI, z_hop=10.0, helper=True):
+    """fakes.make_krap with a FakeBeaconHelper (z_hop given) whose bound cmd_G28 is registered
+    as G28, and a "beacon" object whose homing_helper is that helper, or None when helper is
+    False (Beacon without home_xy_position). Then sets the position and homed axes like
+    homed_krap. Returns (k, p, th, h)."""
+    h = FakeBeaconHelper(z_hop)
+
+    def before_ready(p):
+        p.add_object("beacon", types.SimpleNamespace(homing_helper=h if helper else None))
+        p.lookup_object("gcode").register_command("G28", h.cmd_G28)
+    k, p = fakes.make_krap(ini, zones=[copy.copy(z) for z in zones], before_ready=before_ready)
+    th = p.lookup_object("toolhead"); th.position[:3] = list(pos); th.get_kinematics().homed = set(homed)
+    return k, p, th, h
+
+def test_lift_z_for_beacons_homing():
+    assert beacon_krap([POST], (0, 0, 0), "")[0]._g28_lift_z() == 10.0
+    assert beacon_krap([POST], (0, 0, 0), "", z_hop=0.0)[0]._g28_lift_z() is None     # Beacon's default
+    assert beacon_krap([POST], (0, 0, 0), "", helper=False)[0]._g28_lift_z() is None  # not Beacon's helper
+    assert beacon_krap([POST], (0, 0, 0), "xyz")[0]._g28_lift_z() is None             # Z homed
+
+def test_cold_g28_under_beacons_lift_passes_a_low_zone():
+    def cold(z_hop):
+        k, p, th, h = beacon_krap([BED_CLIP], (0, 0, 0), "", z_hop=z_hop)
+        rails = th.get_kinematics().rails
+
+        def home(gcmd):                       # Beacon's _maybe_zhop, then X and Y
+            if h.z_hop > 0:
+                th.position[2] = h.z_hop      # Z set to 0, lifted, and left unhomed
+            fakes.simulate_home(p, rails[0])  # X ends its home at X0
+            fakes.simulate_home(p, rails[1])
+        h.during = home
+        p.lookup_object("gcode").run_script_from_command("G28")
+        return th
+    assert cold(10.0).get_kinematics().homed == set("xy")    # the clip's top 5 is below the lift
+    with pytest.raises(fakes.CommandError) as e:
+        cold(0.0)                                             # no lift: full height
+    assert str(e.value) == ("KRAP: homing Y at X0.00 would cross red zone 'bed_clip' (X-..20.00); move X"
+                            " out of that range first, or set homing_clearance: move with"
+                            " homing_clearance_axes: y" + STOPPED)
+
+def test_home_y_first_and_homing_z_hop_from_beacons_homing():
+    ini = fakes.BASE_INI + "\n[beacon]\nhome_xy_position: 125,125\nhome_y_before_x: True\nhome_z_hop: 5\n"
+    k, _ = fakes.make_krap(ini)
+    assert (k.home_y_first, k.homing_z_hop) == (True, 5.0)
+    k, _ = fakes.make_krap(ini.replace("home_xy_position: 125,125\n", ""))   # Beacon doesn't home
+    assert (k.home_y_first, k.homing_z_hop) == (False, 10.0)
+    k, _ = fakes.make_krap(fakes.BASE_INI + "\n[beacon]\nhome_xy_position: 125,125\n")
+    assert (k.home_y_first, k.homing_z_hop) == (False, 10.0)                # home_z_hop not set
+    k, _ = fakes.make_krap(ini.replace("[krap]", "[krap]\nhoming_z_hop: 7"))
+    assert k.homing_z_hop == 7.0
+
+def test_bare_g28_in_beacons_home_order():
+    band = box("band", x=(None, 30), y=(90, 110))             # X's home crosses it at Y100
+    k, p, th, base = g28_krap([band], (100, 100, 10))
+    with pytest.raises(p.command_error, match="homing X at Y100.00 would cross red zone 'band'"):
+        p.lookup_object("gcode").run_script_from_command("G28")
+    ini = BEACON_INI + "home_y_before_x: True\n"              # Y homes first: X is left to the backstop
+    k, p, th, h = beacon_krap([band], (100, 100, 10), "xyz", ini=ini)
+    p.lookup_object("gcode").run_script_from_command("G28")
+    assert len(h.calls) == 1
+
 # ---- per zone: a zone counts once the axes it limits are homed (Red's _homed) ---------
 BAR = box("bar", x=(100, 140), z=(None, 8))                   # full depth: no Y bounds
 
@@ -621,7 +693,9 @@ def x_sweep(zone, homed, z, ini=fakes.BASE_INI):
 def test_sweep_judges_a_zone_once_the_axes_it_limits_are_homed():
     assert x_sweep(BAR, "z", 5).name == "bar"                 # limits X and Z: Z homed, X homing
     assert x_sweep(BAR, "z", 10) is None                      # above its top
-    assert x_sweep(box("post", x=(100, 140), y=(200, None)), "z", 5) is None   # limits Y: not judged
+    post = box("post", x=(100, 140), y=(None, 50))            # covers the sweep's Y0
+    assert x_sweep(post, "z", 5) is None                      # limits Y: not judged
+    assert x_sweep(post, "yz", 5).name == "post"              # judged once Y is homed
     zonly = box("zonly", z=(None, 8))
     assert x_sweep(zonly, "z", 5).name == "zonly"
     assert x_sweep(zonly, "", 5) is None                      # Z unhomed: not judged
@@ -664,3 +738,98 @@ def test_refuse_text_for_a_zone_bounded_on_the_other_axis_is_unchanged():
            " first, or set homing_clearance: move with homing_clearance_axes: x")
     assert krap.refuse_text(krap.REFUSE_G28, 0, (0, 150, 5), post) == old
     assert krap.refuse_text(krap.REFUSE_BACKSTOP, 0, (0, 150, 5), post) == old + STOPPED
+
+# ---- move mode's advice: Z homed below a low zone; a zone that spans the other axis ------
+def test_move_mode_z_homed_below_a_low_zone_says_lift_z():         # I3
+    inside = ("KRAP: X ends its home at X0.00, inside red zone 'bed_clip' (X-..20.00);"
+              " lift Z to Z5.00 or higher first")
+    k, p, th, base = g28_krap([BED_CLIP], (100, 50, 2), ini=MOVE_INI)       # "earlier": a bare G28
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28")
+    assert str(e.value) == inside and th.moves == [] and base.calls == []
+    k, p, th, base = g28_krap([BED_CLIP], (10, 50, 2), ini=MOVE_INI)        # "known": G28 Y
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert str(e.value) == inside and th.moves == [] and base.calls == []
+    mid = box("mid", x=(40, 150), y=(100, 140), z=(None, 5))
+    k, p, th, base = g28_krap([mid], (100, 50, 2), ini=MOVE_INI, kalico_rails=True)  # X ends at 60
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28")
+    assert str(e.value) == ("KRAP: X ends its home at X60.00, and homing Y from there would cross red"
+                            " zone 'mid' (X40.00..150.00); lift Z to Z5.00 or higher first")
+    assert th.moves == [] and base.calls == []
+
+def test_lift_z_advice_counts_the_margin_and_a_top_equal_to_z_passes():
+    ini = MOVE_INI.replace("[krap]", "[krap]\nmargin: 1")
+    k, p, th, base = g28_krap([BED_CLIP], (100, 50, 2), ini=ini)
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28")
+    assert str(e.value) == ("KRAP: X ends its home at X0.00, inside red zone 'bed_clip' (X-..21.00);"
+                            " lift Z to Z6.00 or higher first")
+    k, p, th, base = g28_krap([BED_CLIP], (100, 50, 5), ini=MOVE_INI)       # at the top: clear
+    p.lookup_object("gcode").run_script_from_command("G28")
+    assert len(base.calls) == 1
+
+def test_bounds_advice_kept_without_a_top_or_with_z_unhomed():
+    bounds = ("KRAP: X ends its home at X0.00, inside red zone 'low' (X-..20.00);"
+              " check the zone's bounds and [krap] margin")
+    k, p, th, base = g28_krap([box("low", x=(None, 20), y=(200, None))], (100, 100, 2), ini=MOVE_INI)
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28")
+    assert str(e.value) == bounds                             # Z homed, no top
+    k, p, th, base = g28_krap([low(5)], (0, 0, 0), homed="", ini=MOVE_INI)
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28")
+    assert str(e.value) == bounds                             # a top, Z unhomed: full height
+
+STRIP = box("strip", y=(100, 120))                            # no X bound: spans all of X
+
+def test_move_mode_zone_spanning_the_other_axis_gives_the_span_text():   # M6
+    span = "KRAP: homing Y would cross red zone 'strip' (Y100.00..120.00), which spans all of X"
+    for g28 in ("G28", "G28 Y"):                              # "earlier", then "known"
+        k, p, th, base = g28_krap([STRIP], (100, 50, 10), ini=MOVE_INI)
+        with pytest.raises(p.command_error) as e:
+            p.lookup_object("gcode").run_script_from_command(g28)
+        assert str(e.value) == span and th.moves == [] and base.calls == []
+    low_strip = box("low_strip", y=(100, 120), z=(None, 5))   # the span text wins over "lift Z"
+    for g28 in ("G28", "G28 Y"):
+        k, p, th, base = g28_krap([low_strip], (100, 50, 2), ini=MOVE_INI)
+        with pytest.raises(p.command_error) as e:
+            p.lookup_object("gcode").run_script_from_command(g28)
+        assert str(e.value) == ("KRAP: homing Y would cross red zone 'low_strip' (Y100.00..120.00"
+                                " Z-..5.00), which spans all of X")
+
+# ---- require_homed: xyz, clearance axis x, a fault at G28 --------------------------------
+REFUSE_POST = ("KRAP: homing Y at X100.00 would cross red zone 'post' (X60.00..150.00); move X out"
+               " of that range first, or set homing_clearance: move with homing_clearance_axes: y")
+
+def test_require_homed_xyz_with_z_unhomed_at_g28():               # Task 14 review, Minor 1
+    xyz = "[krap]\nrequire_homed: xyz"
+    k, p, th, base = g28_krap([POST], (100, 100, 0), homed="xy", ini=MOVE_INI.replace("[krap]", xyz))
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert str(e.value) == ("KRAP: Z is not homed, so X can't be moved clear of red zone 'post' before"
+                            " homing Y; home Z, or move X by hand")
+    assert th.moves == [] and base.calls == []
+    k, p, th, base = g28_krap([POST], (100, 100, 0), homed="xy", ini=fakes.BASE_INI.replace("[krap]", xyz))
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert str(e.value) == REFUSE_POST and th.moves == [] and base.calls == []
+
+def test_move_mode_clearance_axis_x_moves_y_to_the_face():
+    ini = fakes.BASE_INI.replace("[krap]", "[krap]\nhoming_clearance: move\nhoming_clearance_axes: x")
+    band = box("band", x=(None, 30), y=(90, 110))             # X's home crosses it at Y100
+    k, p, th, base = g28_krap([band], (100, 100, 10), ini=ini)
+    p.lookup_object("gcode").run_script_from_command("G28 X")
+    assert th.moves == [("move", (100.0, 110.0, 10.0))]       # Y homes to its high end: face y_max
+    assert len(base.calls) == 1
+    assert "KRAP: Y 100.00 -> 110.00 before homing X (red zone 'band')" in p.lookup_object("gcode").info
+
+def test_refuse_mode_fault_at_g28_fails_closed(monkeypatch):
+    k, p, th, base = g28_krap([POST], (100, 100, 5))
+    monkeypatch.setattr(k, "_home_sweep", lambda *a, **kw: (_ for _ in ()).throw(ValueError("boom")))
+    with pytest.raises(p.command_error) as e:
+        p.lookup_object("gcode").run_script_from_command("G28 Y")
+    assert str(e.value) == ("KRAP: the homing check failed (boom); homing refused. KRAP_SET ENABLE=0"
+                            " turns the red zones off")
+    assert th.moves == [] and base.calls == []

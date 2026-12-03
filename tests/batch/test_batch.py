@@ -160,6 +160,14 @@ CASES = [
     # every zone as full height.
     ("lift_cold_refuse", "cases/lift_cold_refuse.cfg", ["G28"], "pass"),
     ("lift_cold_move", "cases/lift_cold_move.cfg", ["G28"], "pass"),
+    # the same zone with Z homed below its top: move mode judges a bare G28
+    # at the Z now (Z2), and its advice is to lift Z, not to check the
+    # zone's bounds (refuse mode runs this G28: the backstop judges Y after
+    # [safe_z_home]'s lift)
+    ("move_low_rehome", "cases/lift_cold_move.cfg",
+     ["G28", "G1 X100 Y50 Z2 F6000", "G28"],
+     ("fail", "KRAP: X ends its home at X0.00, inside red zone 'bed_clip'"
+      " (X-..20.00); lift Z to Z5.00 or higher first")),
     # (Red's main refuses this too: it judges Y's pass in 3D at Z0, inside
     # the clip)
     ("lift_no_szh", "cases/lift_no_szh.cfg", ["G28"],
