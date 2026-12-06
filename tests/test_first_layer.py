@@ -1,0 +1,108 @@
+"""KRAP_FIRST_LAYER: rows around the zones, clear moves, the G-code it writes,
+and the purge skipping itself for that file."""
+import importlib
+import os
+import sys
+
+import pytest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+fl = importlib.import_module("klippy.krap_first_layer")
+krap_purge = importlib.import_module("klippy.krap_purge")
+
+INF = float("inf")
+BED = (0., 0., 337., 346.)
+# two front motor mounts, margin already applied (as KRAP holds them)
+ZONES = [(-INF, -INF, 25., 33.), (312., -INF, INF, 33.)]
+W = 0.55
+ARGS = dict(bed=110, extruder=260, surface="Engineering Plate",
+            filament="ABS", speed=80., accel=3000, accel_was=55000)
+
+
+def _in_zone(x, y, pad):
+    return any(z[0] - pad < x < z[2] + pad and z[1] - pad < y < z[3] + pad
+               for z in ZONES)
+
+
+def test_moves_stay_on_the_bed_and_out_of_the_zones():
+    moves = fl.layer_moves(BED, ZONES, W)
+    prev = None
+    for x, y, ext in moves:
+        assert BED[0] + W / 2 - 1e-6 <= x <= BED[2] - W / 2 + 1e-6
+        assert BED[1] + W / 2 - 1e-6 <= y <= BED[3] - W / 2 + 1e-6
+        if prev:
+            for i in range(51):
+                t = i / 50.
+                px = prev[0] + (x - prev[0]) * t
+                py = prev[1] + (y - prev[1]) * t
+                # a bead keeps half its width clear; travel stays out
+                assert not _in_zone(px, py, W / 2 - 1e-6 if ext else 0.)
+        prev = (x, y)
+
+
+def test_covers_the_back_edge_and_the_strip_between_the_zones():
+    moves = fl.layer_moves(BED, ZONES, W)
+    ys = sorted({round(m[1], 4) for m in moves})
+    assert ys[0] < W and ys[-1] > BED[3] - W
+    assert all(abs((b - a) - W) < 1e-6 for a, b in zip(ys, ys[1:]))
+    strip = [m[0] for m in moves if m[1] < 30 and m[2]]
+    assert strip and min(strip) > 25 and max(strip) < 312
+    assert moves[0][1] > BED[3] - W        # starts at the back, away from zones
+
+
+def test_zone_in_the_middle_is_refused():
+    with pytest.raises(ValueError):
+        fl.layer_moves(BED, ZONES + [(100., 100., 120., 120.)], W)
+
+
+def test_gcode_order_and_limits():
+    moves = fl.layer_moves(BED, ZONES, W)
+    g = fl.build_gcode(BED, moves, 0.042, ARGS)
+    assert g.index("EXCLUDE_OBJECT_DEFINE") < g.index("PRINT_START") \
+        < g.index("SET_VELOCITY_LIMIT ACCEL=3000") \
+        < g.index("SET_VELOCITY_LIMIT ACCEL=55000") < g.index("PRINT_END")
+    assert 'SURFACE="Engineering Plate"' in g
+    assert g.count("\nG1 X") == len(moves)
+    no_ex = fl.build_gcode(BED, moves, 0.042, ARGS, exclude=False)
+    assert "EXCLUDE_OBJECT" not in no_ex
+
+
+@pytest.mark.parametrize("word, ok", [
+    ("Engineering Plate", True), ("PLA+", True),
+    ('a"b', False), ("PLA\nG28", False), ("x;y", False), ("", False)])
+def test_words_that_reach_the_file(word, ok):
+    assert bool(fl.WORD.match(word)) == ok
+
+
+def test_file_name_is_the_one_the_purge_skips():
+    assert fl.FIRST_LAYER_FILE == krap_purge.FIRST_LAYER_FILE
+
+
+class _Stub:
+    def __init__(self, filename):
+        ps = type("PS", (), {"filename": filename})()
+        self.printer = type("P", (), {"lookup_object":
+                                      lambda s, n, d=None: ps})()
+        self.planned = False
+
+    def plan(self, gcmd):
+        self.planned = True
+        raise RuntimeError("planned")
+
+
+class _Gcmd:
+    def __init__(self):
+        self.said = []
+
+    def respond_info(self, msg):
+        self.said.append(msg)
+
+
+def test_purge_skips_only_for_the_first_layer_file():
+    stub, gcmd = _Stub("krap_first_layer.gcode"), _Gcmd()
+    krap_purge.KrapPurge.cmd_PURGE_KRAP(stub, gcmd)
+    assert not stub.planned and "skipped" in gcmd.said[0]
+    stub = _Stub("benchy.gcode")
+    with pytest.raises(RuntimeError):
+        krap_purge.KrapPurge.cmd_PURGE_KRAP(stub, _Gcmd())
+    assert stub.planned

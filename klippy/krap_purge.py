@@ -18,6 +18,8 @@ from . import krap
 SHAPES = ("line", "squiggle", "dick", "krap", "krap_3d", "svg", "excit3d")
 DIRECTIONS = {"+x": 0., "-x": 180., "+y": 90., "-y": -90.}
 SIDES = ("front", "back", "left", "right", "any")
+# KRAP_FIRST_LAYER's print covers the bed: the purge skips itself for it
+FIRST_LAYER_FILE = "krap_first_layer.gcode"
 
 
 # ---- shapes ----------------------------------------------------------------
@@ -1065,6 +1067,12 @@ class KrapPurge:
                           % (start[0], start[1], self.park_height))
 
     def cmd_PURGE_KRAP(self, gcmd):
+        ps = self.printer.lookup_object("print_stats", None)
+        if ps is not None and os.path.basename(
+                getattr(ps, "filename", "") or "") == FIRST_LAYER_FILE:
+            gcmd.respond_info("KRAP: purge skipped, the first-layer test"
+                              " covers the bed")
+            return
         plan = self.plan(gcmd)
         self._remember(plan)
         if gcmd.get_int("PREVIEW", 0):
