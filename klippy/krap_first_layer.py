@@ -3,8 +3,8 @@
 # [krap_first_layer] adds _KRAP_FIRST_LAYER, which prints one 0.2 mm layer
 # over the whole bed, around the red zones (their margin included). It
 # writes a G-code file and prints it, so the print start macro heats and
-# meshes as for a real print, and pause/cancel/progress work. KRAP's purge
-# skips itself for this file: the layer covers the bed, so there is nowhere
+# meshes as for a real print, and pause/cancel/progress work. KRAP's park
+# and purge skip themselves for this file: the layer covers the bed, so there is nowhere
 # to put one. The KRAP_FIRST_LAYER macro in krap.cfg gives Mainsail its
 # input fields.
 #
@@ -49,20 +49,22 @@ def row_span(bed, zones, y, w):
 
 
 def layer_moves(bed, zones, w):
-    """[(x, y, extrude)] from the back row to the front, serpentine.
-    A row change extrudes only when it is straight down; otherwise it
+    """[(x, y, extrude)] from the front row to the back, serpentine.
+    The first travel arrives over the middle of the first row and runs
+    along it to the start, so it doesn't cut past a zone beside that row.
+    A row change extrudes only when it is a straight step; otherwise it
     travels along the row that holds the corner, which stays clear."""
-    rows, y = [], bed[3] - w / 2
-    while y >= bed[1] + w / 2 - 1e-9:
+    rows, y = [], bed[1] + w / 2
+    while y <= bed[3] - w / 2 + 1e-9:
         span = row_span(bed, zones, y, w)
         if span:
             rows.append((y, span))
-        y -= w
+        y += w
     moves, x = [], None
     for y, (x0, x1) in rows:
         if x is None:
             start, end = x0, x1
-            moves.append((start, y, False))
+            moves += [((x0 + x1) / 2, y, False), (start, y, False)]
         else:
             start, end = (x0, x1) if abs(x - x0) <= abs(x - x1) else (x1, x0)
             py = moves[-1][1]

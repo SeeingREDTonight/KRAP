@@ -47,7 +47,8 @@ def test_covers_the_back_edge_and_the_strip_between_the_zones():
     assert all(abs((b - a) - W) < 1e-6 for a, b in zip(ys, ys[1:]))
     strip = [m[0] for m in moves if m[1] < 30 and m[2]]
     assert strip and min(strip) > 25 and max(strip) < 312
-    assert moves[0][1] > BED[3] - W        # starts at the back, away from zones
+    assert moves[0][1] < W                 # starts at the front row
+    assert 25 < moves[0][0] < 312          # arriving over its middle
 
 
 def test_zone_in_the_middle_is_refused():
@@ -98,11 +99,15 @@ class _Gcmd:
         self.said.append(msg)
 
 
-def test_purge_skips_only_for_the_first_layer_file():
+@pytest.mark.parametrize("cmd", ["cmd_PURGE_KRAP", "cmd_KRAP_PARKING"])
+def test_purge_and_parking_skip_only_for_the_first_layer_file(cmd):
+    # PRINT_START calls SMART_PARK too: planning it found no room and
+    # cancelled the test print
+    fn = getattr(krap_purge.KrapPurge, cmd)
     stub, gcmd = _Stub("krap_first_layer.gcode"), _Gcmd()
-    krap_purge.KrapPurge.cmd_PURGE_KRAP(stub, gcmd)
+    fn(stub, gcmd)
     assert not stub.planned and "skipped" in gcmd.said[0]
     stub = _Stub("benchy.gcode")
     with pytest.raises(RuntimeError):
-        krap_purge.KrapPurge.cmd_PURGE_KRAP(stub, _Gcmd())
+        fn(stub, _Gcmd())
     assert stub.planned

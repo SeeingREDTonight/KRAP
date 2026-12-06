@@ -27,8 +27,8 @@ PRINT_START EXTRUDER={extruder} BED={bed} LAYER={layer} FILAMENT="{filament}" MA
 
 1. Works out the rows: the bed (and travel) area, minus every enabled red zone with its margin, half a line width in from every edge. Lines are 1.1 × your nozzle diameter wide.
 2. Writes `krap_first_layer.gcode` to your G-code folder and starts it, so pause, cancel and progress work like any print. With `[exclude_object]` the whole bed is defined as one object, so an adaptive mesh covers all of it.
-3. Your print start heats and meshes as usual. KRAP's purge (`PURGE_KRAP` / `LINE_PURGE`) skips itself for this file: the layer covers the bed, so there is nowhere to put one, and the nozzle would print over it.
-4. Prints the layer from the back to the front, row by row. Rows join straight down where they line up; where a row gets shorter or longer at a zone, the nozzle travels along a clear row instead of cutting the corner.
+3. Your print start heats and meshes as usual. KRAP's parking and purge (`KRAP_PARKING` / `SMART_PARK`, `PURGE_KRAP` / `LINE_PURGE`) skip themselves for this file: the layer covers the bed, so there is nowhere to put one, and the nozzle would print over it.
+4. Prints the layer from the front to the back, row by row. It arrives over the middle of the front row and runs along it to the start, so the first move doesn't cut past a zone. Rows join straight back where they line up; where a row gets shorter or longer at a zone, the nozzle travels along a clear row instead of cutting the corner.
 5. Puts your acceleration limit back and runs `PRINT_END`.
 
 The console says how much filament and time the layer will take. On a 337 × 346 mm bed with a 0.5 mm nozzle that's about 8 m and 40 minutes at 80 mm/s.
