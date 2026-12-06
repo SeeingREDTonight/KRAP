@@ -59,13 +59,14 @@ def test_zone_in_the_middle_is_refused():
 def test_gcode_order_and_limits():
     moves = fl.layer_moves(BED, ZONES, W)
     g = fl.build_gcode(BED, moves, 0.042, ARGS)
-    assert g.index("EXCLUDE_OBJECT_DEFINE") < g.index("PRINT_START") \
+    assert g.index("PRINT_START") \
         < g.index("SET_VELOCITY_LIMIT ACCEL=3000") \
         < g.index("SET_VELOCITY_LIMIT ACCEL=55000") < g.index("PRINT_END")
     assert 'SURFACE="Engineering Plate"' in g
     assert g.count("\nG1 X") == len(moves)
-    no_ex = fl.build_gcode(BED, moves, 0.042, ARGS, exclude=False)
-    assert "EXCLUDE_OBJECT" not in no_ex
+    # no objects: an ADAPTIVE mesh becomes KRAP's full-bed mesh, which
+    # scans between the zones (a whole-bed object got only a rectangle)
+    assert "EXCLUDE_OBJECT" not in g
 
 
 def test_first_move_goes_via_krap_center():

@@ -84,25 +84,20 @@ def layer_moves(bed, zones, w):
 
 
 def build_gcode(bed, moves, e_per_mm, a, print_start=PRINT_START,
-                exclude=True, approach=()):
+                approach=()):
     """approach: clear waypoints from KRAP_CENTER's spot to moves[0]; the
     file can't know where the print start leaves the toolhead, so it goes
-    to that spot first, around the zones."""
+    to that spot first, around the zones.
+    No exclude_object definition on purpose: with none, an ADAPTIVE=1 mesh
+    becomes KRAP's full-bed mesh, which scans between the zones; a
+    whole-bed object would get only the largest clear rectangle."""
     out = ["; KRAP_FIRST_LAYER %s"
-           % " ".join("%s=%s" % kv for kv in sorted(a.items()))]
-    if exclude:
-        out.append(
-            "EXCLUDE_OBJECT_DEFINE NAME=first_layer CENTER=%.2f,%.2f"
-            " POLYGON=[[%.2f,%.2f],[%.2f,%.2f],[%.2f,%.2f],[%.2f,%.2f]]"
-            % ((bed[0] + bed[2]) / 2, (bed[1] + bed[3]) / 2, bed[0], bed[1],
-               bed[2], bed[1], bed[2], bed[3], bed[0], bed[3]))
-    out += [print_start.format(layer=LAYER, **a),
+           % " ".join("%s=%s" % kv for kv in sorted(a.items())),
+           print_start.format(layer=LAYER, **a),
             "SET_PRINT_STATS_INFO TOTAL_LAYER=1 CURRENT_LAYER=1",
             "G90", "M83",
-            "SET_VELOCITY_LIMIT ACCEL=%d" % a["accel"]]
-    if exclude:
-        out.append("EXCLUDE_OBJECT_START NAME=first_layer")
-    out += ["G1 Z2 F600", "KRAP_CENTER"]
+            "SET_VELOCITY_LIMIT ACCEL=%d" % a["accel"],
+            "G1 Z2 F600", "KRAP_CENTER"]
     out += ["G1 X%.3f Y%.3f F%d" % (x, y, TRAVEL * 60) for x, y in approach]
     px = py = None
     for x, y, ext in moves:
@@ -114,10 +109,7 @@ def build_gcode(bed, moves, e_per_mm, a, print_start=PRINT_START,
             out.append("G1 X%.3f Y%.3f E%.5f F%d" % (
                 x, y, math.hypot(x - px, y - py) * e_per_mm, a["speed"] * 60))
         px, py = x, y
-    out.append("G1 Z2 F600")
-    if exclude:
-        out.append("EXCLUDE_OBJECT_END NAME=first_layer")
-    out += ["SET_VELOCITY_LIMIT ACCEL=%d" % a["accel_was"], "PRINT_END", ""]
+    out += ["G1 Z2 F600", "SET_VELOCITY_LIMIT ACCEL=%d" % a["accel_was"], "PRINT_END", ""]
     return "\n".join(out)
 
 
@@ -192,11 +184,10 @@ class FirstLayer:
         if approach is None:
             raise gcmd.error("KRAP_FIRST_LAYER: no clear route from the bed"
                              " centre to the first row")
-        exclude = self.printer.lookup_object("exclude_object", None) is not None
         sd = self.printer.lookup_object("virtual_sdcard")
         with open(os.path.join(sd.sdcard_dirname, FIRST_LAYER_FILE), "w") as f:
             f.write(build_gcode(bed, moves, self.e_per_mm, a,
-                                self.print_start, exclude, approach))
+                                self.print_start, approach))
         length = sum(math.hypot(b[0] - p[0], b[1] - p[1])
                      for p, b in zip(moves, moves[1:]) if b[2])
         gcmd.respond_info(
