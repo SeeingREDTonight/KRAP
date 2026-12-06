@@ -19,6 +19,7 @@ import math
 import os
 import re
 
+from . import krap
 from .krap_purge import FIRST_LAYER_FILE
 
 LAYER = 0.2
@@ -83,7 +84,10 @@ def layer_moves(bed, zones, w):
 
 
 def build_gcode(bed, moves, e_per_mm, a, print_start=PRINT_START,
-                exclude=True):
+                exclude=True, approach=()):
+    """approach: clear waypoints from KRAP_CENTER's spot to moves[0]; the
+    file can't know where the print start leaves the toolhead, so it goes
+    to that spot first, around the zones."""
     out = ["; KRAP_FIRST_LAYER %s"
            % " ".join("%s=%s" % kv for kv in sorted(a.items()))]
     if exclude:
@@ -98,7 +102,8 @@ def build_gcode(bed, moves, e_per_mm, a, print_start=PRINT_START,
             "SET_VELOCITY_LIMIT ACCEL=%d" % a["accel"]]
     if exclude:
         out.append("EXCLUDE_OBJECT_START NAME=first_layer")
-    out.append("G1 Z2 F600")
+    out += ["G1 Z2 F600", "KRAP_CENTER"]
+    out += ["G1 X%.3f Y%.3f F%d" % (x, y, TRAVEL * 60) for x, y in approach]
     px = py = None
     for x, y, ext in moves:
         if not ext:
@@ -139,12 +144,24 @@ class FirstLayer:
             desc="Use the KRAP_FIRST_LAYER macro")
 
     def area(self):
-        krap = self.printer.lookup_object("krap")
-        m = krap.machine
+        core = self.printer.lookup_object("krap")
+        m = core.machine
         b = m.bed.intersect(m.travel)
         zones = [(z.lo[0], z.lo[1], z.hi[0], z.hi[1])
-                 for z in krap.zones.values() if z.enabled]
+                 for z in core.zones.values() if z.enabled]
         return (b.x0, b.y0, b.x1, b.y1), zones
+
+    def approach(self, first):
+        """Waypoints from KRAP_CENTER's spot to the first move (inclusive)."""
+        core = self.printer.lookup_object("krap")
+        zones = [z for z in core.zones.values() if z.enabled]
+        home = core.planner.centres(core._all_zones())[0]
+        if home is None:
+            return None
+        t = core.machine.travel
+        mid = ((t.x0 + t.x1) / 2., (t.y0 + t.y1) / 2.)
+        return krap.clear_route(core.planner, zones, home[1], first, mid,
+                                extra=True)
 
     def _word(self, gcmd, name):
         v = gcmd.get(name).strip()
@@ -171,11 +188,15 @@ class FirstLayer:
             moves = layer_moves(bed, zones, self.width)
         except ValueError as e:
             raise gcmd.error("KRAP_FIRST_LAYER: %s" % e)
+        approach = self.approach(moves[0][:2])
+        if approach is None:
+            raise gcmd.error("KRAP_FIRST_LAYER: no clear route from the bed"
+                             " centre to the first row")
         exclude = self.printer.lookup_object("exclude_object", None) is not None
         sd = self.printer.lookup_object("virtual_sdcard")
         with open(os.path.join(sd.sdcard_dirname, FIRST_LAYER_FILE), "w") as f:
             f.write(build_gcode(bed, moves, self.e_per_mm, a,
-                                self.print_start, exclude))
+                                self.print_start, exclude, approach))
         length = sum(math.hypot(b[0] - p[0], b[1] - p[1])
                      for p, b in zip(moves, moves[1:]) if b[2])
         gcmd.respond_info(

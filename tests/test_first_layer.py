@@ -68,6 +68,19 @@ def test_gcode_order_and_limits():
     assert "EXCLUDE_OBJECT" not in no_ex
 
 
+def test_first_move_goes_via_krap_center():
+    # the print start can leave the toolhead anywhere (after a mesh: X5, by a
+    # front zone); a straight line from there to the front row hit a zone
+    moves = fl.layer_moves(BED, ZONES, W)
+    g = fl.build_gcode(BED, moves, 0.042, ARGS,
+                       approach=[(168.5, 60.), moves[0][:2]]).splitlines()
+    i = g.index("KRAP_CENTER")
+    assert g[i - 1] == "G1 Z2 F600"
+    assert g[i + 1].startswith("G1 X168.500 Y60.000")
+    assert not any(ln.startswith("G1 X") for ln in g[:i])
+    assert g.index("G1 Z0.20 F600") > i + 2       # still up while travelling
+
+
 @pytest.mark.parametrize("word, ok", [
     ("Engineering Plate", True), ("PLA+", True),
     ('a"b', False), ("PLA\nG28", False), ("x;y", False), ("", False)])
