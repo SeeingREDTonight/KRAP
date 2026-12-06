@@ -2983,32 +2983,41 @@ class KRAP:
                            count=(1, 2))
         return None if v is None else (v[0], v[-1])
 
-    def _mesh_grid(self, counts=None):
-        """The full-mesh grid over the reachable bed, or None. Points:
-        counts (an explicit PROBE_COUNT) if given, else mesh_spacing if
-        set, else [bed_mesh] probe_count."""
+    def _mesh_grid(self, counts=None, area=None):
+        """The full-mesh grid over the reachable bed (or the part of it in
+        area, for an adaptive mesh), or None. Points: counts (an explicit
+        PROBE_COUNT) if given, else mesh_spacing if set, else [bed_mesh]
+        probe_count (over area: at that probe_count's spacing)."""
         if self.mesh_cfg is None:
             return None
-        region = self.planner.probe_reach().intersect(self.mesh_cfg["rect"])
+        full = self.planner.probe_reach().intersect(self.mesh_cfg["rect"])
+        region = full if area is None else full.intersect(area)
         if not region.valid(1.0):
             return None
         if self.mesh_spacing and not counts:
             counts = tuple(max(3, int(round(span / sp)) + 1) for span, sp in
                            ((region.x1 - region.x0, self.mesh_spacing[0]),
                             (region.y1 - region.y0, self.mesh_spacing[1])))
+        if not counts and area is not None:
+            fc = self.mesh_cfg["count"]
+            counts = tuple(
+                max(3, int(math.ceil(span * (n - 1) / fspan - 1e-9)) + 1)
+                for span, fspan, n in
+                ((region.x1 - region.x0, full.x1 - full.x0, fc[0]),
+                 (region.y1 - region.y0, full.y1 - full.y0, fc[1])))
         counts = counts or self.mesh_cfg["count"]
         return Grid(region, counts[0], counts[1])
 
-    def _plan_multi(self, zones, counts=None):
+    def _plan_multi(self, zones, counts=None, area=None):
         """(grid, scans, covered) for a stitched full mesh, or None."""
-        grid = self._mesh_grid(counts)
+        grid = self._mesh_grid(counts, area)
         if grid is None:
             return None
         scans, covered = plan_cover(grid, self.planner.mesh_obstacles(zones),
                                     self.max_scans)
         return grid, scans, covered
 
-    def _plan_continuous(self, zones, counts=None):
+    def _plan_continuous(self, zones, counts=None, area=None):
         """One serpentine scan whose rows are each as wide as the red zones
         allow: narrow between the front motors, full width beyond them.
         plan_rapid's path over the mesh grid, for Beacon. Returns (grid,
@@ -3016,7 +3025,7 @@ class KRAP:
         stretch; path: nozzle XY points for Beacon to fly."""
         if self.machine.direction != "x":
             return None
-        grid = self._mesh_grid(counts)
+        grid = self._mesh_grid(counts, area)
         if grid is None:
             return None
         nx = grid.nx
@@ -3067,12 +3076,21 @@ class KRAP:
             return None
         return bm
 
-    def _pass_on(self, gcmd):
-        """(profile, the user's other parameters for the base command)."""
+    def _pass_on(self, gcmd, adaptive=False):
+        """(profile, the user's other parameters for the base command). An
+        adaptive mesh saves as krap_adaptive unless PROFILE= is given, so
+        it never replaces the user's full-bed profile."""
         params = gcmd.get_command_parameters()
         extra = " ".join("%s=%s" % kv for kv in params.items()
                          if kv[0].upper() not in self.MESH_OWN_PARAMS)
-        return params.get("PROFILE", "default"), extra
+        return params.get("PROFILE", "krap_adaptive" if adaptive
+                          else "default"), extra
+
+    def _mark_adaptive(self, area):
+        """Note on last_mesh that a full-mode scan was an adaptive one."""
+        if area is not None and isinstance(self.last_mesh, dict):
+            self.last_mesh.update(adaptive=True, adaptive_mode="krap_full",
+                                  requested=area.as_list())
 
     def _base_mesh(self, area_args, counts, profile, extra):
         """One scan by the real BED_MESH_CALIBRATE."""
@@ -3109,7 +3127,7 @@ class KRAP:
                               % (filled, profile))
         return filled
 
-    def _continuous_mesh(self, gcmd, zones):
+    def _continuous_mesh(self, gcmd, zones, area=None):
         """Full mesh in one Beacon scan along a custom path. Beacon's own
         sampling, zero reference and matrix code do the work; KRAP swaps in
         the path for this one call and fills in the points the path
@@ -3122,14 +3140,14 @@ class KRAP:
         if not all(callable(getattr(helper, n, None))
                    for n in ("_generate_path", "_generate_matrix")):
             return False
-        planned = self._plan_continuous(zones, self._mesh_counts(gcmd))
+        planned = self._plan_continuous(zones, self._mesh_counts(gcmd), area)
         if planned is None:
             return False
         grid, rows, path, reached = planned
         n_reached = sum(1 for row in reached for c in row if c)
         if n_reached == grid.nx * grid.ny:
             return False             # nothing in the way: plain scan
-        profile, extra = self._pass_on(gcmd)
+        profile, extra = self._pass_on(gcmd, area is not None)
         speed = gcmd.get_float("SPEED", 100., above=0.)
         widths = sorted({i1 - i0 + 1 for _j, i0, i1 in rows})
         gcmd.respond_info(
@@ -3381,7 +3399,7 @@ class KRAP:
         except self.printer.command_error:
             return None
 
-    def _rapid_mesh(self, gcmd, zones):
+    def _rapid_mesh(self, gcmd, zones, area=None):
         """Full-bed METHOD=rapid_scan on Klipper/Kalico's own bed mesh: KRAP
         supplies the scan path (reachable points only, routed around the
         red zones) and fills the rest. Returns False to fall back."""
@@ -3404,7 +3422,7 @@ class KRAP:
                 return False
             if not rapid_scan_probe_ok(name):
                 return False
-        grid = self._mesh_grid(self._mesh_counts(gcmd))
+        grid = self._mesh_grid(self._mesh_counts(gcmd), area)
         if grid is None:
             return False
         # dry run on the grid bed_mesh will generate
@@ -3428,7 +3446,7 @@ class KRAP:
         if kind == "klipper" and not name.startswith("probe_eddy_current") \
                 and not self._eddy_bed_mesh_patched(obj):
             return self._decline_rapid(gcmd, name, self._eddy_ng(name))
-        profile, extra = self._pass_on(gcmd)
+        profile, extra = self._pass_on(gcmd, area is not None)
         state = {"used": False, "plan": None, "points": None,
                  "fell_back": False}
         zones_now = zones
@@ -3624,21 +3642,21 @@ class KRAP:
                           gcmd, rect=[xs[0], ys[0], xs[-1], ys[-1]])
         return True
 
-    def _multi_mesh(self, gcmd, zones):
+    def _multi_mesh(self, gcmd, zones, area=None):
         """Full mesh from several Beacon/Klipper scans, stitched onto one
         grid. Returns False (and does nothing) when one scan is enough or
         the bed mesh interface isn't what KRAP expects."""
         bm = self._mesh_target()
         if bm is None or self.mesh_cfg is None:
             return False
-        planned = self._plan_multi(zones, self._mesh_counts(gcmd))
+        planned = self._plan_multi(zones, self._mesh_counts(gcmd), area)
         if planned is None:
             return False
         grid, scans, covered = planned
         region = grid.rect
         if len(scans) <= 1:
             return False
-        profile, extra = self._pass_on(gcmd)
+        profile, extra = self._pass_on(gcmd, area is not None)
         speed = gcmd.get_float("SPEED", 100., above=0.)
         xo, yo = self.machine.offset
         npts = sum(1 for row in covered for c in row if c)
@@ -3907,17 +3925,33 @@ class KRAP:
                 area = objects if area is None else area.intersect(objects)
                 adaptive_used = True
                 objects_area = objects
-        if (area is None and not adaptive_used and self.enabled
-                and self.full_mesh in ("continuous", "multi")
-                and "PROBE_METHOD" not in params):
+        full_ok = (self.enabled and self.full_mesh in ("continuous", "multi")
+                   and "PROBE_METHOD" not in params)
+        full_area = None
+        if adaptive_used and full_ok:
+            # a print reaching between or past the zones: the largest clear
+            # rectangle would leave part of it unmeshed, so the full-bed
+            # mode scans around the zones over the print's area instead
+            mesh, region = self.planner.plan_mesh(zones, area)
+            if mesh is not None and mesh.area() < region.area() - 1e-6:
+                full_area = area
+        if full_ok and (full_area is not None
+                        or (area is None and not adaptive_used)):
+            if full_area is not None:
+                gcmd.respond_info(
+                    "KRAP: the print reaches past the red zones; scanning"
+                    " around them over its area")
             if self.full_mesh == "continuous" and \
-                    self._continuous_mesh(gcmd, zones):
+                    self._continuous_mesh(gcmd, zones, full_area):
+                self._mark_adaptive(full_area)
                 return
             if self.full_mesh == "continuous" and \
                     params.get("METHOD", "").lower() == "rapid_scan" and \
-                    self._rapid_mesh(gcmd, zones):
+                    self._rapid_mesh(gcmd, zones, full_area):
+                self._mark_adaptive(full_area)
                 return
-            if self._multi_mesh(gcmd, zones):
+            if self._multi_mesh(gcmd, zones, full_area):
+                self._mark_adaptive(full_area)
                 return
         mesh, region = self.planner.plan_mesh(zones, area)
         if mesh is None and area is not None:

@@ -125,3 +125,60 @@ def test_svg_numbers_after_close_are_an_error_not_a_hang():
         krap_purge._path_strokes("M0 0 L10 0 L10 10 Z 5 5")
     # a new command after Z is fine
     assert len(krap_purge._path_strokes("M0 0 L10 0 L10 10 Z M20 0 L30 0")) == 2
+
+
+# two front towers, like Red's motor mounts, on the 250 x 250 fake bed
+TOWERS = [box("left", x=(None, 30), y=(None, 40)),
+          box("right", x=(220, None), y=(None, 40))]
+MESH_INI = fakes.BASE_INI.replace(
+    "[krap]", "[bed_mesh]\nmesh_min: 0,0\nmesh_max: 250,250\n"
+    "probe_count: 11,11\n\n[krap]\nfull_mesh: continuous")
+
+
+def _adaptive_run(objects):
+    """Run an ADAPTIVE mesh for print objects covering `objects`; returns
+    (area the full-bed mode got or None, what went to the base mesh)."""
+    k, p = fakes.make_krap(MESH_INI, zones=[copy.copy(z) for z in TOWERS])
+    gc = p.lookup_object("gcode")
+    sent, got = [], []
+    k.mesh_base = "BASE_MESH"
+    gc.register_command("BASE_MESH",
+                        lambda g: sent.append(g.get_command_parameters()))
+    k._object_area = lambda margin: krap.Rect(*objects)
+
+    def full_mode(gcmd, zones, area=None):
+        got.append(area)
+        return True
+    k._continuous_mesh = full_mode
+    k._run_mesh_inner(fakes.FakeGCmd(p, {"ADAPTIVE": "1"},
+                                     "BED_MESH_CALIBRATE"))
+    return (got[0] if got else None), sent
+
+
+def test_adaptive_print_between_the_zones_scans_around_them():
+    # wide parts past the towers plus a part out front in the strip
+    # between them: the largest clear rectangle would leave one or the
+    # other unmeshed
+    area, sent = _adaptive_run((10, 5, 240, 120))
+    assert area is not None and not sent
+    assert (area.x0, area.y0, area.x1, area.y1) == (10, 5, 240, 120)
+
+
+def test_adaptive_print_inside_the_strip_keeps_the_rectangle():
+    area, sent = _adaptive_run((60, 5, 190, 120))
+    assert area is None and len(sent) == 1
+
+
+def test_adaptive_print_clear_of_the_zones_keeps_the_rectangle():
+    area, sent = _adaptive_run((80, 120, 170, 200))
+    assert area is None and len(sent) == 1
+
+
+def test_adaptive_grid_keeps_the_full_grid_spacing():
+    k, p = fakes.make_krap(MESH_INI, zones=[copy.copy(z) for z in TOWERS])
+    full = k._mesh_grid()
+    part = k._mesh_grid(area=krap.Rect(60, 5, 190, 120))
+    step = lambda g, a, n: (getattr(g.rect, a + "1") - getattr(g.rect, a + "0")) / (n - 1)
+    assert step(part, "x", part.nx) <= step(full, "x", full.nx) + 1e-9
+    assert step(part, "y", part.ny) <= step(full, "y", full.ny) + 1e-9
+    assert part.nx < full.nx and part.ny < full.ny

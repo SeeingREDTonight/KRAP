@@ -5,7 +5,7 @@ With `override_bed_mesh: True` (the default), **every** `BED_MESH_CALIBRATE` goe
 | You send | KRAP does |
 |---|---|
 | `BED_MESH_CALIBRATE` | full bed mesh, avoiding the zones (see below) |
-| `BED_MESH_CALIBRATE ADAPTIVE=1` | mesh only where the print is, kept inside the safe area |
+| `BED_MESH_CALIBRATE ADAPTIVE=1` | mesh only where the print is, kept inside the safe area; a print reaching between or past the zones gets the full-bed mode over its area (see below) |
 | `BED_MESH_CALIBRATE MESH_MIN=… MESH_MAX=…` | your area, trimmed to the safe area if needed |
 | anything with `MESH_RADIUS` (round beds) | passed straight through untouched |
 | any mesh while KRAP is off (`KRAP_SET ENABLE=0`) | one scan of the largest area clear of the zones, so a forgotten `ENABLE=0` can't mesh into them |
@@ -15,6 +15,8 @@ With `override_bed_mesh: True` (the default), **every** `BED_MESH_CALIBRATE` goe
 - **`continuous`** (default, scanning probes): one scan of the whole bed. Rows near the obstacles get shorter to squeeze between them, and the few points the probe can't reach are filled in (see below). Which probes can do it: see [Which mesh your probe gets](#which-mesh-your-probe-gets).
 - **`multi`**: several rectangular meshes, each clear of the zones, stitched into one, then the gaps are filled the same way. Used automatically when a continuous scan isn't possible.
 - **`single`**: one plain rectangle, the largest the probe can reach without entering a zone. No filling.
+
+**Adaptive meshes near the zones.** When the print's area fits in one clear rectangle, an adaptive mesh is that rectangle. When it doesn't (say a wide print that also reaches into the strip between two front motor mounts), the full-bed mode (`continuous` or `multi`) runs over the print's area instead, at the same point spacing as a full mesh, so no part of the print is left unmeshed. It's saved as `krap_adaptive` (see below). With `single`, or a probe that can't do either mode, it stays the largest clear rectangle.
 
 **How `multi` stitches.** Each later scan is levelled to the earlier ones over the points they share. The console says how many points that was and how well they agree afterwards. A `!!` warning marks a weak seam: fewer than 3 shared points, a difference of more than 0.03 mm, or a scan that shares none.
 
