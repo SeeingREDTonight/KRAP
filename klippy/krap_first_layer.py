@@ -3,8 +3,8 @@
 # [krap_first_layer] adds _KRAP_FIRST_LAYER, which prints one 0.2 mm layer
 # over the whole bed, around the red zones (their margin included). It
 # writes a G-code file and prints it, so the print start macro heats and
-# meshes as for a real print, and pause/cancel/progress work. KRAP's park
-# and purge skip themselves for this file: the layer covers the bed, so there is nowhere
+# meshes as for a real print, and pause/cancel/progress work. KRAP parks at
+# the front and skips the purge for this file: the layer covers the bed, so there is nowhere
 # to put one. The KRAP_FIRST_LAYER macro in krap.cfg gives Mainsail its
 # input fields.
 #

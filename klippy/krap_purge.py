@@ -18,8 +18,8 @@ from . import krap
 SHAPES = ("line", "squiggle", "dick", "krap", "krap_3d", "svg", "excit3d")
 DIRECTIONS = {"+x": 0., "-x": 180., "+y": 90., "-y": -90.}
 SIDES = ("front", "back", "left", "right", "any")
-# KRAP_FIRST_LAYER's print covers the bed: parking and the purge skip
-# themselves for it (there is no room to plan a purge)
+# KRAP_FIRST_LAYER's print covers the bed: the purge skips itself for it
+# and parking goes to the front of the bed (there is no room for a purge)
 FIRST_LAYER_FILE = "krap_first_layer.gcode"
 
 
@@ -730,7 +730,8 @@ class KrapPurge:
         return file_print_time(path) if path else None
 
     # -- planning
-    def plan(self, gcmd=None):
+    def plan(self, gcmd=None, need_room=True):
+        """The purge plan; with need_room=False, None when nothing fits."""
         g = (lambda k, d: gcmd.get(k, d)) if gcmd else (lambda k, d: d)
         shape = g("SHAPE", self.shape).lower()
         if shape not in BUILDERS:
@@ -791,6 +792,8 @@ class KrapPurge:
         placed = self._place(strokes, bead + 2 * meta.get("radius", 0.),
                              box, side, location, dirs)
         if placed is None:
+            if not need_room:
+                return None
             raise self.printer.command_error(
                 "KRAP: no room on the bed for the %s purge: try another"
                 " SHAPE, SIDE or a smaller one" % shape)
@@ -1063,12 +1066,27 @@ class KrapPurge:
             msg += "\n  " + plan["note"]
         return msg
 
+    def _park_front(self, gcmd, why):
+        """Park over the front edge of the bed (middle, or the nearest
+        clear spot), for when there is no purge to park next to."""
+        m = self.core.machine
+        zones = [z for z in self.core.zones.values() if z.enabled]
+        xy = self.core.planner.safe_point(
+            zones, ((m.bed.x0 + m.bed.x1) / 2., m.bed.y0), False)
+        if xy is None:
+            raise self.printer.command_error(
+                "KRAP: nowhere clear to park at the front (%s)" % why)
+        self._run_restoring(self._lift_and_go(xy, self.park_height,
+                                              self.park_height), "_KRAP_PARK")
+        gcmd.respond_info("KRAP: parked at the front X%.1f Y%.1f Z%.1f (%s)"
+                          % (xy[0], xy[1], self.park_height, why))
+
     def cmd_KRAP_PARKING(self, gcmd):
         if first_layer_printing(self.printer):
-            gcmd.respond_info("KRAP: parking skipped, the first-layer test"
-                              " covers the bed")
-            return
-        plan = self.plan(gcmd)
+            return self._park_front(gcmd, "first-layer test, no purge")
+        plan = self.plan(gcmd, need_room=False)
+        if plan is None:
+            return self._park_front(gcmd, "no room for the purge")
         self._remember(plan)
         start = plan["strokes"][0][0]
         self._run_restoring(self._lift_and_go(start[:2], self.park_height,

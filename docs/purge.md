@@ -4,7 +4,7 @@ Add `[krap_purge]` to `krap.cfg` (the template has every option, commented) and 
 
 | Command | KAMP name | What it does |
 |---|---|---|
-| `KRAP_PARKING` | `SMART_PARK` | park at the start of the planned purge, at `park_height`, ready to heat up there |
+| `KRAP_PARKING` | `SMART_PARK` | park at the start of the planned purge, at `park_height`, ready to heat up there. With no room for a purge (or during the [first-layer test](first-layer.md)) it parks over the front edge of the bed instead |
 | `PURGE_KRAP` | `LINE_PURGE` | draw the purge next to the print |
 
 **Coming from KAMP?**

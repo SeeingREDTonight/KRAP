@@ -80,15 +80,20 @@ def test_file_name_is_the_one_the_purge_skips():
 
 
 class _Stub:
-    def __init__(self, filename):
+    def __init__(self, filename, room=True):
         ps = type("PS", (), {"filename": filename})()
         self.printer = type("P", (), {"lookup_object":
                                       lambda s, n, d=None: ps})()
-        self.planned = False
+        self.planned, self.room, self.front = False, room, None
 
-    def plan(self, gcmd):
+    def plan(self, gcmd, need_room=True):
         self.planned = True
+        if not self.room and not need_room:
+            return None
         raise RuntimeError("planned")
+
+    def _park_front(self, gcmd, why):
+        self.front = why
 
 
 class _Gcmd:
@@ -99,11 +104,8 @@ class _Gcmd:
         self.said.append(msg)
 
 
-@pytest.mark.parametrize("cmd", ["cmd_PURGE_KRAP", "cmd_KRAP_PARKING"])
-def test_purge_and_parking_skip_only_for_the_first_layer_file(cmd):
-    # PRINT_START calls SMART_PARK too: planning it found no room and
-    # cancelled the test print
-    fn = getattr(krap_purge.KrapPurge, cmd)
+def test_purge_skips_only_for_the_first_layer_file():
+    fn = krap_purge.KrapPurge.cmd_PURGE_KRAP
     stub, gcmd = _Stub("krap_first_layer.gcode"), _Gcmd()
     fn(stub, gcmd)
     assert not stub.planned and "skipped" in gcmd.said[0]
@@ -111,3 +113,19 @@ def test_purge_and_parking_skip_only_for_the_first_layer_file(cmd):
     with pytest.raises(RuntimeError):
         fn(stub, _Gcmd())
     assert stub.planned
+
+
+def test_parking_goes_to_the_front_without_a_purge():
+    # PRINT_START calls SMART_PARK too: planning it found no room and
+    # cancelled the test print
+    fn = krap_purge.KrapPurge.cmd_KRAP_PARKING
+    stub = _Stub("krap_first_layer.gcode")
+    fn(stub, _Gcmd())
+    assert not stub.planned and "first-layer" in stub.front
+    stub = _Stub("benchy.gcode", room=False)
+    fn(stub, _Gcmd())
+    assert stub.planned and "no room" in stub.front
+    stub = _Stub("benchy.gcode")             # room: the normal park
+    with pytest.raises(RuntimeError):
+        fn(stub, _Gcmd())
+    assert stub.front is None
